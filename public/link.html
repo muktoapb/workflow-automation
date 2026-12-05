@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Link this device · MuktoOS</title>
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="apple-touch-icon" href="/icons/apple-touch-icon.png">
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <main style="max-width:420px;padding-top:12vh">
+    <div class="shell"><div class="card stack" id="box">
+      <h1>Link this device</h1>
+      <p class="muted">This phone is not linked yet. Request access, then approve it on the Mac.</p>
+      <label class="f"><span>Device name</span><input id="name" placeholder="My iPhone"></label>
+      <button class="btn primary" id="req">Request access</button>
+    </div></div>
+  </main>
+  <script type="module">
+    const box = document.getElementById('box');
+    const nameInput = document.getElementById('name');
+    nameInput.value = /iPhone/.test(navigator.userAgent) ? 'iPhone' : /iPad/.test(navigator.userAgent) ? 'iPad' : /Android/.test(navigator.userAgent) ? 'Android phone' : 'Phone';
+    document.getElementById('req').onclick = async () => {
+      const res = await fetch('/api/pair/request', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ name: nameInput.value.trim() }) });
+      const data = await res.json();
+      if (!res.ok) { alert(data.error || 'Request failed'); return; }
+      box.innerHTML = '<h1>Approve on the Mac</h1><p class="muted">A popup appeared on the Mac. Approve it only if it shows this code:</p><div class="code-big"></div><p class="small muted" id="st">Waiting…</p>';
+      box.querySelector('.code-big').textContent = data.code;
+      const st = box.querySelector('#st');
+      const started = Date.now();
+      const poll = async () => {
+        const r = await fetch(`/api/pair/status?id=${encodeURIComponent(data.id)}&key=${encodeURIComponent(data.pollKey)}`).then((x) => x.json()).catch(() => ({ status: 'pending' }));
+        if (r.status === 'approved') { st.textContent = 'Approved. Opening…'; location.replace('/'); return; }
+        if (r.status === 'denied') { st.textContent = 'Denied on the Mac.'; return; }
+        if (r.status === 'unknown' || Date.now() - started > 5 * 60_000) { st.textContent = 'Request expired. Reload to try again.'; return; }
+        setTimeout(poll, 2000);
+      };
+      poll();
+    };
+  </script>
+</body>
+</html>

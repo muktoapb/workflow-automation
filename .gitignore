@@ -1,0 +1,12 @@
+node_modules/
+.DS_Store
+
+# never publish secrets, local settings or logs
+.env
+.env.*
+*.log
+*.pem
+*.key
+config.json
+.claude/
+.muktoos/
