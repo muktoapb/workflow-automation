@@ -9,7 +9,7 @@ const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'muktoos-login-test-'));
 process.env.APP_CONFIG_DIR = dir;
 const login = await import('../src/login.js');
 const { loadConfig } = await import('../src/config.js');
-const { parseProbe } = await import('../src/status.js');
+const { parseProbe, parseMeminfo, parseVmStat, parsePs, topMemory, machineStatus } = await import('../src/status.js');
 test.after(() => fs.rmSync(dir, { recursive: true, force: true }));
 
 const refused = async (fn, status, words) => {
@@ -119,4 +119,35 @@ test('server status: the probe answer becomes numbers, and missing parts stay em
   assert.deepEqual(full, { uptime: 1876543.21, load: 0.42, cpus: 4, mem: { total: 8000000 * 1024, used: 2000000 * 1024 }, disk: { total: 30000000 * 1024, used: 7654321 * 1024 } });
   assert.deepEqual(parseProbe('up=\nload=\ncpus=\nmem= \n'), { uptime: null, load: null, cpus: null, mem: null, disk: null });
   assert.deepEqual(parseProbe('Welcome to the server!\nload=1.5\ncpus=2\n'), { uptime: null, load: 1.5, cpus: 2, mem: null, disk: null });
+});
+
+test('this machine: memory and swap from what Linux and macOS report, and nothing made up when it is missing', () => {
+  const K = 1024, M = 1024 ** 2;
+  assert.deepEqual(parseMeminfo('MemTotal:        2000000 kB\nMemFree:          100000 kB\nMemAvailable:     500000 kB\nSwapTotal:       5000000 kB\nSwapFree:        4000000 kB\n'),
+    { mem: { total: 2000000 * K, used: 1500000 * K }, swap: { total: 5000000 * K, used: 1000000 * K } });
+  assert.deepEqual(parseMeminfo('MemTotal: 2000000 kB\nMemAvailable: 500000 kB\nSwapTotal: 0 kB\nSwapFree: 0 kB\n').swap, null, 'no swap set up');
+  assert.deepEqual(parseMeminfo(''), { mem: null, swap: null });
+  const vm = 'Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages free:                    1000.\nPages active:                 90000.\nPages inactive:                3000.\nPages speculative:              500.\nPages wired down:             40000.\n';
+  assert.deepEqual(parseVmStat(vm, 8192 * M, 'total = 5120.00M  used = 1024.00M  free = 4096.00M  (encrypted)'),
+    { mem: { total: 8192 * M, used: 8192 * M - 4500 * 16384 }, swap: { total: 5120 * M, used: 1024 * M } });
+  assert.deepEqual(parseVmStat(vm, 8192 * M, 'total = 0.00M  used = 0.00M  free = 0.00M  (encrypted)').swap, null);
+  assert.deepEqual(parseVmStat('', 8192 * M), { mem: null, swap: null });
+});
+
+test('this machine: the programs that hold the most memory are named without their arguments, and added up by name', () => {
+  const ps = ['  11  512000 node', '  12   1024 sshd', '  13  204800 node', '   2       0 kworker/0:1', '  14 307200 /Applications/Some App.app/Contents/MacOS/Some App Helper (Renderer)', 'junk line', '  15  2048 postgres', '  16  4096 tmux: server'].join('\n');
+  const rows = parsePs(ps);
+  assert.deepEqual(rows.map((r) => [r.pid, r.name]), [[11, 'node'], [12, 'sshd'], [13, 'node'], [14, 'Some App Helper (Renderer)'], [15, 'postgres'], [16, 'tmux: server']]);
+  assert.deepEqual(topMemory(rows, 3), [{ name: 'node', memory: 716800 * 1024, count: 2 }, { name: 'Some App Helper (Renderer)', memory: 307200 * 1024, count: 1 }, { name: 'tmux: server', memory: 4096 * 1024, count: 1 }]);
+  assert.deepEqual([parsePs(''), topMemory([])], [[], []]);
+});
+
+test('this machine: one answer with everything Home shows', async () => {
+  const m = await machineStatus({ fresh: true });
+  assert.equal(m.ok, true);
+  assert.ok(m.hostname && m.os && m.kernel && m.arch && m.cpus >= 1 && m.load.length === 3 && m.uptime > 0 && !Number.isNaN(Date.parse(m.at)));
+  assert.ok(m.mem.total > 0 && m.mem.used > 0 && m.mem.used <= m.mem.total);
+  assert.ok(m.disk.total > 0 && m.disk.used >= 0 && m.disk.used <= m.disk.total);
+  assert.ok(m.app.node.startsWith('v') && m.app.uptime >= 0 && m.app.memory > 0);
+  assert.ok(Array.isArray(m.top) && m.top.every((t) => t.name && !t.name.includes('/') && t.memory > 0 && t.count >= 1));
 });

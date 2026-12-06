@@ -253,7 +253,6 @@ const ICON = {
   link: '<path d="M9 15l6-6"/><path d="M10.5 6.5l1-1a4.2 4.2 0 0 1 6 6l-1 1M13.5 17.5l-1 1a4.2 4.2 0 0 1-6-6l1-1"/>',
   swap: '<path d="M7 4v16M4 17l3 3 3-3M17 20V4M14 7l3-3 3 3"/>',
   terminal: '<rect x="3" y="4" width="18" height="16" rx="3"/><path d="M7 10l3 2.5L7 15M12.5 15H17"/>',
-  user: '<circle cx="12" cy="8" r="4"/><path d="M4.5 20.5c1.1-3.6 4-5.5 7.5-5.5s6.4 1.9 7.5 5.5"/>',
 };
 const ico = (name) => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICON[name]}</svg>`;
 
@@ -296,7 +295,7 @@ document.addEventListener('click', async (e) => {
 
 const computerFullWarning = (ai) => `Give ${ai} full access to this Mac?\n\nIt can run any command as you, open apps, and change or delete files in your home folder without asking first. There is NO undo here: no snapshots, no backups.\n\nKeys, password stores, browser data and .env files are off limits, and it is told to ask before deleting, installing, sending or paying. Codex is held to that by its sandbox. With Claude, shell commands are not fenced in, so there it is a rule the AI follows, not a wall.\n\nFor most tasks "Ask first" is safer: you see the plan before anything happens.`;
 
-// ---- Home: what is waiting, the numbers, how the servers are doing ----------
+// ---- Home: what is waiting, the numbers, the machine MuktoOS runs on ---------
 const gb = (bytes) => { const g = bytes / 1024 ** 3; return g >= 10 ? g.toFixed(0) : g.toFixed(1); };
 const upFor = (sec) => (sec >= 172800 ? `${Math.floor(sec / 86400)} days` : sec >= 7200 ? `${Math.floor(sec / 3600)} hours` : `${Math.max(1, Math.floor(sec / 60))} min`);
 function meter(label, pct, detail) {
@@ -305,20 +304,38 @@ function meter(label, pct, detail) {
   return `<div class="srv-m"><div class="row between small"><span class="muted">${label}</span><b>${p}%</b></div>
     <div class="progress"><div class="${p >= 90 ? 'hot' : p >= 70 ? 'warm' : ''}" style="width:${Math.min(100, Math.max(2, p))}%"></div></div><div class="small muted">${esc(detail)}</div></div>`;
 }
-function serverCard(s) {
-  const head = `<div class="row between" style="flex-wrap:nowrap;gap:10px"><span class="item-main"><b>${esc(s.name || s.hostname)}</b>
-    <span class="small muted mono">${esc(s.self ? s.hostname : serverOf(s))}</span></span><span class="badge ${s.pending ? 'running' : s.ok ? 'ok' : 'failed'}">${s.pending ? 'checking…' : s.ok ? 'online' : 'not reachable'}</span></div>`;
-  if (s.pending) return `<a class="srv" href="#/servers">${head}<div class="small muted">Waiting for its answer…</div></a>`;
-  if (!s.ok) return `<a class="srv" href="#/servers">${head}<div class="small" style="color:var(--red)">${esc(s.error || 'No answer')}</div></a>`;
+// The machine MuktoOS runs on, on Home: the meters, what the machine is, and what holds its memory.
+const size = (bytes) => (bytes >= 1024 ** 3 ? `${gb(bytes)} GB` : `${Math.round(bytes / 1024 ** 2)} MB`);
+function machineCard(m) {
+  if (!m.ok) return `<div class="card small" style="color:var(--red)">Could not read this machine: ${esc(m.error || 'no answer')}</div>`;
   const part = (x) => (x ? (x.used / x.total) * 100 : null);
-  const cpu = s.load != null && s.cpus ? Math.min(100, (s.load / s.cpus) * 100) : null;
-  const foot = [s.uptime != null ? `Running for ${upFor(s.uptime)}` : '', s.self ? '' : `${s.sites} project${s.sites === 1 ? '' : 's'}`].filter(Boolean).join(' · ');
-  return `<a class="srv" href="#/servers">${head}<div class="srv-ms">
-    ${meter('CPU load', cpu, cpu == null ? '' : `${s.load.toFixed(2)} on ${s.cpus} CPU${s.cpus === 1 ? '' : 's'}`)}
-    ${meter('Memory', part(s.mem), s.mem ? `${gb(s.mem.used)} of ${gb(s.mem.total)} GB` : '')}
-    ${meter('Disk', part(s.disk), s.disk ? `${gb(s.disk.used)} of ${gb(s.disk.total)} GB` : '')}</div>
-    ${foot ? `<div class="small muted">${foot}</div>` : ''}</a>`;
+  const fact = (label, value) => `<div><span class="small muted">${label}</span><span>${esc(value)}</span></div>`;
+  return `<div class="card machine">
+    <div class="row between" style="gap:4px 10px"><span class="item-main"><b>${esc(m.hostname)}</b><span class="small muted">${esc(m.os)} · running for ${upFor(m.uptime)}</span></span>
+      <span class="small muted">as of ${when(m.at)}</span></div>
+    <div class="srv-ms four">
+      ${meter('CPU load', Math.min(100, (m.load[0] / m.cpus) * 100), `${m.load.map((x) => x.toFixed(2)).join(' · ')} in 1, 5, 15 min`)}
+      ${meter('Memory', part(m.mem), `${gb(m.mem.used)} of ${gb(m.mem.total)} GB`)}
+      ${meter('Swap', m.swap ? part(m.swap) : 0, m.swap ? `${gb(m.swap.used)} of ${gb(m.swap.total)} GB` : 'No swap')}
+      ${meter('Disk', part(m.disk), m.disk ? `${gb(m.disk.used)} of ${gb(m.disk.total)} GB` : '')}</div>
+    <div class="mfacts">${fact('Processor', `${m.cpu || m.arch} · ${m.cpus} core${m.cpus === 1 ? '' : 's'}`)}${fact('System', `${m.kernel} · ${m.arch}`)}
+      ${fact('MuktoOS', `running for ${upFor(m.app.uptime)} · ${size(m.app.memory)} of memory · Node ${m.app.node.replace(/^v/, '')}`)}</div>
+    ${m.top.length ? `<div><div class="small muted" style="margin-bottom:6px">Holding the most memory</div><div class="tops">${m.top.map((t) => `<div class="row between small" style="flex-wrap:nowrap"><span class="mono">${esc(t.name)}${t.count > 1 ? ` <span class="muted">× ${t.count}</span>` : ''}</span><span class="nowrap">${size(t.memory)}</span></div>`).join('')}</div></div>` : ''}
+  </div>`;
 }
+// One server on the Servers page: how it is doing right now (`st`, from its last look-only check).
+function serverLive(st) {
+  if (!st || st.pending) return '<div class="small muted">Waiting for its answer…</div>';
+  if (!st.ok) return `<div class="small" style="color:var(--red)">${esc(st.error || 'No answer')}</div>`;
+  const part = (x) => (x ? (x.used / x.total) * 100 : null);
+  const cpu = st.load != null && st.cpus ? Math.min(100, (st.load / st.cpus) * 100) : null;
+  return `<div class="srv-ms">
+    ${meter('CPU load', cpu, cpu == null ? '' : `${st.load.toFixed(2)} on ${st.cpus} CPU${st.cpus === 1 ? '' : 's'}`)}
+    ${meter('Memory', part(st.mem), st.mem ? `${gb(st.mem.used)} of ${gb(st.mem.total)} GB` : '')}
+    ${meter('Disk', part(st.disk), st.disk ? `${gb(st.disk.used)} of ${gb(st.disk.total)} GB` : '')}</div>
+    ${st.uptime != null ? `<div class="small muted">Running for ${upFor(st.uptime)} · checked ${when(st.at)}</div>` : ''}`;
+}
+const serverBadge = (st) => (!st || st.pending ? '<span class="badge running">checking…</span>' : st.ok ? '<span class="badge ok">online</span>' : '<span class="badge failed">not reachable</span>');
 
 async function viewHome() {
   const blank = '<span class="stat"><span class="avatar"></span><span class="item-main"><b>–</b><span class="small muted">&nbsp;</span></span></span>';
@@ -326,9 +343,9 @@ async function viewHome() {
   <div id="waiting"></div>
   <div class="home"><div class="home-main">
   <div class="group"><h3>Overview</h3><div class="stats" id="stats">${blank.repeat(4)}</div></div>
-  <div class="group"><div class="row between"><h3>Servers</h3><button class="btn sm" id="srvrefresh">Refresh</button></div>
-    <div class="srvs" id="srvs"><div class="empty">Checking the servers…</div></div></div>
-  ${config.hosted ? '' : `<div class="group"><h3>This Mac</h3>${config.local ? `<div class="card stack" id="pc">
+  <div class="group"><div class="row between"><h3>${config.hosted ? 'This server' : 'This Mac'}</h3><button class="btn sm" id="mrefresh">Refresh</button></div>
+    <div id="machine"><div class="card empty">Reading…</div></div></div>
+  ${config.hosted ? '' : `<div class="group"><h3>Ask an AI on this Mac</h3>${config.local ? `<div class="card stack" id="pc">
       <textarea id="pc-text" rows="2" style="font-family:var(--sans);font-size:14px;min-height:64px" placeholder="Ask an AI to do something on this Mac: tidy my Downloads folder, find last month's invoice PDF, download a file and open it…"></textarea>
       <div class="row between"><div class="row">
         <select id="pc-eng" style="width:auto" title="AI">${Object.entries(ENGINE_LABEL).map(([k, v]) => `<option value="${k}" ${k === (config.aiEngine || 'claude') ? 'selected' : ''}>${v}</option>`).join('')}</select>
@@ -351,20 +368,14 @@ async function viewHome() {
     } catch (e) { fail(e); $('#pc-go').disabled = false; }
   };
   api('/api/dashboard').then(renderDash).catch(() => { if ($('#dash-side')) $('#dash-side').innerHTML = '<div class="empty">Could not load.</div>'; });
-  let slow = null;
-  const loadServers = async (fresh) => {
-    try {
-      const list = await api(`/api/servers/status${fresh ? '?fresh=1' : ''}`);
-      if (!$('#srvs')) return;
-      $('#srvs').innerHTML = list.map(serverCard).join('') || '<div class="empty">No servers yet. Add one on the Servers page.</div>';
-      clearTimeout(slow);
-      if (list.some((s) => s.pending)) slow = setTimeout(() => loadServers(), 3000); // a slow server: ask again for its answer
-    } catch (e) { if ($('#srvs')) $('#srvs').innerHTML = `<div class="empty">Could not check the servers: ${esc(e.message)}</div>`; }
+  const loadMachine = async (fresh) => {
+    try { const m = await api(`/api/machine${fresh ? '?fresh=1' : ''}`); if ($('#machine')) $('#machine').innerHTML = machineCard(m); }
+    catch (e) { if ($('#machine')) $('#machine').innerHTML = `<div class="card empty">Could not read this machine: ${esc(e.message)}</div>`; }
   };
-  loadServers();
-  $('#srvrefresh').onclick = async (e) => { e.target.disabled = true; e.target.textContent = 'Checking…'; await loadServers(true); e.target.disabled = false; e.target.textContent = 'Refresh'; };
-  const again = setInterval(() => { if (!document.hidden) loadServers(); }, 60_000); // a page left open keeps showing the present
-  viewListeners.push(() => { clearInterval(again); clearTimeout(slow); });
+  loadMachine();
+  $('#mrefresh').onclick = async (e) => { e.target.disabled = true; e.target.textContent = 'Reading…'; await loadMachine(true); e.target.disabled = false; e.target.textContent = 'Refresh'; };
+  const again = setInterval(() => { if (!document.hidden) loadMachine(); }, 60_000); // a page left open keeps showing the present
+  viewListeners.push(() => clearInterval(again));
 }
 
 const ENGINE_LABEL = { claude: 'Claude', agy: 'Gemini (Antigravity)', codex: 'Codex' };
@@ -516,15 +527,20 @@ const editProject = (site, done = route) => modal(siteForm(site), (el, close) =>
 
 // Projects: a searchable list. Tapping a project opens its own page.
 async function viewSites() {
-  const sites = await api('/api/sites');
+  const [sites, known] = await Promise.all([api('/api/sites'), api('/api/servers').catch(() => [])]);
   const types = [...new Set(sites.map((s) => s.type))];
   const tags = [...new Set(sites.flatMap((s) => s.tags))].sort();
-  const f = { q: $('#gq').value, type: 'all', tag: '', where: '' };
+  // the servers that hold projects: one login is one server, as on the Servers page
+  const on = (s) => (s.hostname ? `${s.username}@${s.hostname}:${s.port}` : '');
+  const servers = known.filter((s) => s.sites);
+  const named = new Map(servers.map((s) => [on(s), s.name || '']));
+  const f = { q: $('#gq').value, type: 'all', tag: '', where: '', server: '' };
   app.innerHTML = `<div class="row between page-head"><div><h1>Projects</h1><p class="sub" id="pcount"></p></div>
     <div class="row"><button class="btn" id="scan">Scan server</button><button class="btn" id="import">Import</button><button class="btn primary" id="add">Add project</button></div></div>
     <div class="filters">
       <input id="pq" type="search" placeholder="Search name, server, tag, folder…" autocomplete="off" value="${esc(f.q)}">
       <select id="pwhere"><option value="">Anywhere</option><option value="server">On a server</option><option value="mac">Mac only</option><option value="failed">Last run failed</option></select>
+      ${servers.length > 1 ? `<select id="psrv" aria-label="Server"><option value="">All servers</option>${servers.map((s) => `<option value="${esc(on(s))}">${esc(s.name || serverOf(s))} · ${s.sites}</option>`).join('')}</select>` : ''}
       ${tags.length ? `<select id="ptag"><option value="">All tags</option>${tags.map((t) => `<option>${esc(t)}</option>`).join('')}</select>` : ''}
     </div>
     ${types.length > 1 ? `<div class="chips scroll-x" id="tf"><span class="chip on" data-t="all">All <small>${sites.length}</small></span>${types.map((t) => `<span class="chip" data-t="${esc(t)}">${esc(TYPE_LABEL[t] || t)} <small>${sites.filter((s) => s.type === t).length}</small></span>`).join('')}</div>` : ''}
@@ -539,8 +555,8 @@ async function viewSites() {
     let shown = 0;
     for (const el of $$('#plist .item')) {
       const s = sites.find((x) => x.id === Number(el.dataset.id));
-      const hay = [s.domain, s.hostname, s.username, s.type, TYPE_LABEL[s.type], s.wp_path, s.local_path, s.docker, ...s.tags].filter(Boolean).join(' ').toLowerCase();
-      const ok = words.every((w) => hay.includes(w)) && (f.type === 'all' || s.type === f.type) && (!f.tag || s.tags.includes(f.tag))
+      const hay = [s.domain, s.hostname, s.username, named.get(on(s)), s.type, TYPE_LABEL[s.type], s.wp_path, s.local_path, s.docker, ...s.tags].filter(Boolean).join(' ').toLowerCase();
+      const ok = words.every((w) => hay.includes(w)) && (f.type === 'all' || s.type === f.type) && (!f.tag || s.tags.includes(f.tag)) && (!f.server || on(s) === f.server)
         && (!f.where || (f.where === 'server' ? !!s.hostname : f.where === 'mac' ? !s.hostname : ['failed', 'partial'].includes(s.last_status)));
       el.hidden = !ok;
       if (ok) shown++;
@@ -550,6 +566,7 @@ async function viewSites() {
   };
   $('#pq').oninput = (e) => { f.q = e.target.value; apply(); };
   $('#pwhere').onchange = (e) => { f.where = e.target.value; apply(); };
+  if ($('#psrv')) $('#psrv').onchange = (e) => { f.server = e.target.value; apply(); };
   if ($('#ptag')) $('#ptag').onchange = (e) => { f.tag = e.target.value; apply(); };
   $$('#tf .chip').forEach((c) => { c.onclick = () => { f.type = c.dataset.t; $$('#tf .chip').forEach((x) => x.classList.toggle('on', x === c)); apply(); }; });
   apply();
@@ -637,14 +654,36 @@ async function viewProject(siteId) {
 
 async function viewServers() {
   const servers = await api('/api/servers');
-  app.innerHTML = `<div class="row between"><div><h1>Servers</h1><p class="sub">SSH logins. Add a server once; scan it to add its projects, or start an AI chat about the server itself.</p></div>
-    <div class="row"><button class="btn primary" id="addsrv">Add server</button></div></div>
-    <div class="shell"><div class="card">${servers.length ? `<table class="t cards"><thead><tr><th>Server</th><th>Projects</th><th></th></tr></thead><tbody>
-    ${servers.map((s, i) => `<tr data-i="${i}"><td data-l="Server"><b>${esc(s.name || s.hostname)}</b><div class="mono small muted">${esc(serverOf(s))}</div></td>
-      <td data-l="Projects" class="small">${s.sites ? `${s.types.map(typeTag).join('')}<div class="muted">${s.domains.map(esc).join(', ')}</div>` : '<span class="muted">none yet</span>'}</td>
-      <td><div class="row" style="justify-content:flex-end;flex-wrap:nowrap"><button class="btn sm primary" data-a="chat" title="An AI chat about this whole server: it can look right away, and changes only after you approve its plan">AI chat</button><button class="btn sm" data-a="test">SSH test</button><button class="btn sm" data-a="scan">Scan</button>
-        <button class="btn sm" data-a="edit">Rename</button>${s.sites ? '' : '<button class="btn sm danger" data-a="del">Remove</button>'}</div></td></tr>`).join('')}
-    </tbody></table>` : '<div class="empty">No servers yet. Add one with its SSH login, then scan it.</div>'}</div></div>`;
+  const key = (s) => `${s.username}@${s.hostname}:${s.port}`;
+  app.innerHTML = `<div class="row between page-head"><div><h1>Servers</h1><p class="sub">SSH logins, and how each server is doing right now. Add a server once; scan it to add its projects, or start an AI chat about the server itself.</p></div>
+    <div class="row">${servers.length ? '<button class="btn" id="srvrefresh">Refresh</button>' : ''}<button class="btn primary" id="addsrv">Add server</button></div></div>
+    ${servers.length ? `<div class="srvs" id="srvlist">${servers.map((s, i) => `<div class="srv" data-i="${i}">
+      <div class="row between" style="flex-wrap:nowrap;gap:10px"><span class="item-main"><b>${esc(s.name || s.hostname)}</b><span class="small muted mono">${esc(serverOf(s))}</span></span><span data-badge>${serverBadge()}</span></div>
+      <div class="srv-live" data-live>${serverLive()}</div>
+      <div class="small">${s.sites ? `${s.types.map(typeTag).join('')}<div class="muted">${s.domains.map(esc).join(', ')}</div>` : '<span class="muted">No projects yet</span>'}</div>
+      <div class="row srv-acts"><button class="btn sm primary" data-a="chat" title="An AI chat about this whole server: it can look right away, and changes only after you approve its plan">AI chat</button><button class="btn sm" data-a="test">SSH test</button><button class="btn sm" data-a="scan">Scan</button>
+        <button class="btn sm" data-a="edit">Rename</button>${s.sites ? '' : '<button class="btn sm danger" data-a="del">Remove</button>'}</div></div>`).join('')}</div>`
+    : '<div class="card empty">No servers yet. Add one with its SSH login, then scan it.</div>'}`;
+  // how each one is doing: its last look-only check, asked again while one still waits for its answer
+  let slow = null;
+  const loadStatus = async (fresh) => {
+    if (!servers.length) return;
+    try {
+      const list = await api(`/api/servers/status${fresh ? '?fresh=1' : ''}`);
+      const by = new Map(list.map((st) => [key(st), st]));
+      $$('#srvlist .srv').forEach((card) => {
+        const st = by.get(key(servers[Number(card.dataset.i)]));
+        $('[data-badge]', card).innerHTML = serverBadge(st);
+        $('[data-live]', card).innerHTML = serverLive(st);
+      });
+      clearTimeout(slow);
+      if (list.some((st) => st.pending)) slow = setTimeout(() => loadStatus(), 3000);
+    } catch (e) { $$('#srvlist [data-live]').forEach((el) => { el.innerHTML = `<div class="small muted">Could not check: ${esc(e.message)}</div>`; }); }
+  };
+  loadStatus();
+  if ($('#srvrefresh')) $('#srvrefresh').onclick = async (e) => { e.target.disabled = true; e.target.textContent = 'Checking…'; await loadStatus(true); e.target.disabled = false; e.target.textContent = 'Refresh'; };
+  const again = setInterval(() => { if (!document.hidden) loadStatus(); }, 60_000);
+  viewListeners.push(() => { clearInterval(again); clearTimeout(slow); });
   const form = (s = {}) => modal(`<h2>${s.hostname ? 'Rename server' : 'Add server'}</h2><div class="stack">
       <label class="f"><span>Name (optional)</span><input name="name" value="${esc(s.name || '')}" placeholder="Hetzner VPS 1"></label>
       <div class="row" style="flex-wrap:nowrap"><label class="f" style="flex:2"><span>SSH hostname / IP</span><input name="hostname" value="${esc(s.hostname || '')}" ${s.hostname ? 'readonly' : ''}></label>
@@ -660,9 +699,9 @@ async function viewServers() {
     $('[data-save]', el).onclick = async () => { try { await api('/api/servers', { body: body() }); close(); toast('Saved'); route(); } catch (e) { fail(e); } };
   });
   $('#addsrv').onclick = () => form();
-  $$('tr[data-i]').forEach((tr) => {
-    const s = servers[Number(tr.dataset.i)];
-    tr.onclick = async (e) => {
+  $$('#srvlist .srv').forEach((card) => {
+    const s = servers[Number(card.dataset.i)];
+    card.onclick = async (e) => {
       const a = e.target.closest('[data-a]')?.dataset.a;
       if (!a) return;
       try {
@@ -703,101 +742,12 @@ function runSummary(rs) {
   return parts.join(' · ') || '—';
 }
 
-async function viewRuns() {
-  const [sites, tags, runs] = await Promise.all([api('/api/sites'), api('/api/tags'), api('/api/runs')]);
-  const names = new Map(sites.map((s) => [s.id, s.domain]));
-  const sel = new Set(['all']);
-  let kind = 'update', current = runs.find((r) => ['running', 'stopping'].includes(r.status)) || null;
-  const history = (list) => (list.length ? `<div class="list">${list.map((r) => `<a class="item" href="#/runs/${r.id}"><span class="item-main"><b>${esc(kindWord(r.kind))} · ${r.total} project${r.total === 1 ? '' : 's'}</b>
-      <span class="small muted">#${r.id} · ${when(r.created_at)} · ${r.ok} ok${r.failed ? ` · ${r.failed} failed` : ''}${r.done < r.total ? ` · ${r.done}/${r.total} done` : ''}</span></span>
-      ${badge(r.status)}<span class="chev">›</span></a>`).join('')}</div>` : '<div class="empty">No runs yet. Start one above or from a project page.</div>');
-  app.innerHTML = `<div class="page-head"><h1>Runs</h1></div>
-  <div class="group"><h3>Run on many projects</h3></div>
-  <p class="sub" style="margin-bottom:10px">${sites.length} projects. Pick tags, choose what to do, press Start. Projects run one after another.</p>
-  <div class="shell grid2">
-    <div class="card stack">
-      <div><h3 style="margin-top:0">Projects</h3><div class="chips" id="tags">
-        <span class="chip on" data-t="all">all <small>${sites.length}</small></span>
-        ${tags.filter((t) => t.tag !== 'all').map((t) => `<span class="chip" data-t="${esc(t.tag)}">${esc(t.tag)} <small>${t.n}</small></span>`).join('')}
-      </div></div>
-      <div><h3>Action</h3><div class="seg" id="kind">
-        <button data-k="update" class="on">Update WordPress</button><button data-k="deploy">Deploy</button><button data-k="check">Check only</button><button data-k="cache">Clear cache</button></div>
-        <p class="small muted" id="kindhelp" style="margin:6px 0 0"></p></div>
-      <div id="opts" class="stack">
-        <div class="row"><label class="check"><input type="checkbox" id="o-core" checked> Core</label>
-          <label class="check"><input type="checkbox" id="o-plugins" checked> Plugins</label>
-          <label class="check"><input type="checkbox" id="o-themes" checked> Themes</label>
-          <label class="check"><input type="checkbox" id="o-premium" checked> Premium plugins &amp; themes</label></div>
-        <label class="f"><span>Clear cache</span><select id="o-cache"><option value="auto">Only if something updated</option><option value="always">Always</option><option value="never">Never</option></select></label>
-      </div>
-      <button class="btn primary" id="start" ${sites.length ? '' : 'disabled'}>Start</button>
-      <div id="status"></div>
-    </div>
-    <div class="card" id="term"></div>
-  </div>
-  <div class="group" style="margin-top:22px"><h3>History</h3></div>
-  <div id="runhistory">${history(runs)}</div>`;
-  const term = terminal($('#term'), names);
-  const count = () => (sel.has('all') ? sites.length : sites.filter((s) => s.tags.some((t) => sel.has(t))).length);
-  const renderStart = () => { $('#start').textContent = `Start · ${count()} project${count() === 1 ? '' : 's'}`; $('#start').disabled = !count() || !!current; };
-  $$('#tags .chip').forEach((c) => c.onclick = () => {
-    const t = c.dataset.t;
-    if (t === 'all') { sel.clear(); sel.add('all'); } else { sel.delete('all'); sel.has(t) ? sel.delete(t) : sel.add(t); if (!sel.size) sel.add('all'); }
-    $$('#tags .chip').forEach((x) => x.classList.toggle('on', sel.has(x.dataset.t)));
-    renderStart();
-  });
-  const HELP = {
-    update: 'Core, plugins and themes on WordPress projects. Other types are skipped.',
-    deploy: 'git pull → build → restart → health check, with automatic rollback. Projects whose server folder is not a git repo fail safely.',
-    check: 'Read-only: versions, pending updates, git status, health.',
-    cache: 'WordPress caches. Other types are skipped.',
-  };
-  const setKind = (k) => {
-    kind = k;
-    $$('#kind button').forEach((x) => x.classList.toggle('on', x.dataset.k === k));
-    $('#opts').style.display = kind === 'update' ? '' : 'none';
-    $('#kindhelp').textContent = HELP[k];
-  };
-  $$('#kind button').forEach((b) => b.onclick = () => setKind(b.dataset.k));
-  setKind('update');
-  const renderStatus = () => {
-    renderStart();
-    if (!current) { $('#status').innerHTML = ''; return; }
-    const pct = current.total ? Math.round((current.done / current.total) * 100) : 0;
-    const active = ['running', 'stopping'].includes(current.status);
-    $('#status').innerHTML = `<div class="row between"><a href="#/runs/${current.id}"><b>Run #${current.id}</b></a> ${badge(current.status)}</div>
-      <div class="progress" style="margin:8px 0"><div style="width:${pct}%"></div></div>
-      <div class="row between small muted"><span>${current.done}/${current.total} · ${current.ok} ok · ${current.failed} failed</span>
-      ${active ? `<button class="btn sm danger" id="stop" ${current.status === 'stopping' ? 'disabled' : ''}>Stop</button>` : ''}</div>
-      ${current.status === 'stopping' ? '<p class="small muted">Stopping after the current command finishes…</p>' : ''}`;
-    if ($('#stop')) $('#stop').onclick = () => api(`/api/runs/${current.id}/stop`, { body: {} }).catch(fail);
-    if (!active) current = null, setTimeout(renderStart, 0);
-  };
-  if (current) {
-    const d = await api(`/api/runs/${current.id}`);
-    current = d.run; term.set(d.logs);
-  }
-  renderStatus();
-  $('#start').onclick = async () => {
-    if (kind === 'deploy' && !confirm(`Deploy ${count()} project${count() === 1 ? '' : 's'} from git?`)) return;
-    try {
-      const body = { kind, tags: [...sel], options: { core: $('#o-core').checked, plugins: $('#o-plugins').checked, themes: $('#o-themes').checked, premium: $('#o-premium').checked, cache: $('#o-cache').value } };
-      current = await api('/api/runs', { body });
-      term.set([]);
-      renderStatus();
-    } catch (e) { fail(e); }
-  };
-  on('run', (r) => { if (current && r.id === current.id) { current = r; renderStatus(); } else if (!current && r.status === 'running') { current = r; term.set([]); renderStatus(); } });
-  on('log', (r) => { if (current && r.run_id === current.id) term.add(r); });
-  on('finished', (r) => { if (current && r.id === current.id) { current = r; renderStatus(); } });
-  on('finished', async () => { const list = await api('/api/runs').catch(() => null); if (list && $('#runhistory')) $('#runhistory').innerHTML = history(list); });
-}
-
 async function viewRunDetail(runId) {
   const d = await api(`/api/runs/${runId}`);
   let run = d.run;
   const names = new Map(d.sites.map((s) => [s.site_id, s.domain]));
-  app.innerHTML = `<div class="row between"><div><h1>Run #${run.id} <span id="rbadge">${badge(run.status)}</span></h1>
+  app.innerHTML = `<a class="backlink" href="#/sites${d.sites.length === 1 ? `/${d.sites[0].site_id}` : ''}">‹ ${d.sites.length === 1 ? esc(d.sites[0].domain) : 'Projects'}</a>
+    <div class="row between"><div><h1>Run #${run.id} <span id="rbadge">${badge(run.status)}</span></h1>
     <p class="sub">${esc(run.kind)} · ${esc(run.started_by)} · ${when(run.created_at)}</p></div><div id="ractions"></div></div>
     <div class="shell grid2"><div class="card"><table class="t"><tbody id="rsites"></tbody></table></div><div class="card" id="term"></div></div>`;
   const term = terminal($('#term'), names);
@@ -1338,15 +1288,16 @@ async function viewSettings(open) {
 function renderMcp(cfg, m, fresh = '') {
   const el = $('#mcpbox');
   if (!el) return;
-  const urls = [m.address, m.dnsName].filter(Boolean).map((host) => `http://${host}:${m.port}/mcp`);
+  // the https address first (Tailscale Serve carries it, when set up): a secret store of the agent's own may put the token only into https requests
+  const urls = [m.httpsUrl, ...[m.address, m.dnsName].filter(Boolean).map((host) => `http://${host}:${m.port}/mcp`)].filter(Boolean);
   const example = JSON.stringify({ mcpServers: { muktoos: { type: 'http', url: urls[0] || `http://TAILSCALE-ADDRESS:${m.port}/mcp`, headers: { Authorization: 'Bearer YOUR_TOKEN' } } } }, null, 2);
   const dis = cfg.local ? '' : 'disabled';
   el.innerHTML = `${setHead('link', 'accent', 'MCP server', `For an AI agent of your own on your Tailscale network. It can read, add, change and delete tasks, and approve a task so the AI here starts on it. It listens only on the Tailscale address of ${cfg.hosted ? 'this server' : 'this computer'}: the internet cannot reach it.`)}
     ${opt('MCP server', m.enabled && !m.listening ? `<span class="err">${esc(m.error || 'Starting…')}</span> It tries again every half minute.` : '',
     `<div class="row between"><span>${m.enabled ? badge(m.listening ? 'ok' : 'failed') : ''} <span class="muted" id="mcp-state">${m.enabled ? (m.listening ? 'On' : 'On, but not reachable') : 'Off'}</span></span>
       ${cfg.local ? (m.enabled ? '<button class="btn danger sm" id="mcp-off">Turn off</button>' : '<button class="btn primary sm" id="mcp-on">Turn on</button>') : ''}</div>`)}
-    ${m.listening ? opt('Address for the agent', 'Health check without a token: the same address ending in <code>/health</code>.',
-    urls.map((u) => `<div class="row between mcp-url" style="flex-wrap:nowrap;gap:8px"><span class="mono" style="overflow-wrap:anywhere">${esc(u)}</span><button class="btn sm" type="button" data-copy="${esc(u)}">Copy</button></div>`).join(''), { wide: true }) : ''}
+    ${m.listening ? opt('Address for the agent', `${m.httpsUrl ? 'Give the agent the https address if it keeps the token in a secret store of its own: some put the token only into https requests. ' : ''}Health check without a token: ${m.httpsUrl ? 'an http' : 'the same'} address ending in <code>/health</code>.`,
+    (m.httpsOpen ? '<div class="err small" id="mcp-open" style="margin-bottom:8px">Tailscale Funnel is on for the https address, so it is open to the internet. Turn Funnel off on this machine.</div>' : '') + urls.map((u) => `<div class="row between mcp-url" style="flex-wrap:nowrap;gap:8px"><span class="mono" style="overflow-wrap:anywhere">${esc(u)}</span><button class="btn sm" type="button" data-copy="${esc(u)}">Copy</button></div>`).join(''), { wide: true }) : ''}
     ${opt('Token', m.tokenFromEnv ? 'Set by <code>MCP_API_TOKEN</code> in the environment: change it there.' : 'The agent sends it with every request. MuktoOS keeps only its fingerprint, so it is shown once: when it is made.',
     fresh ? `<div class="row between" style="flex-wrap:nowrap;gap:8px"><input id="mcp-token" class="mono" readonly aria-label="The new token" value="${esc(fresh)}"><button class="btn sm primary" type="button" data-copy="${esc(fresh)}">Copy</button></div>
         <div class="small" style="margin-top:6px"><b>Copy it now.</b> It is not shown again; if it is lost, make a new one.</div>`
@@ -1755,7 +1706,7 @@ async function route() {
   viewListeners = [];
   $$('.modal-bg, .lightbox').forEach((m) => m.remove()); // a pop-up never outlives its page
   const [name = '', param] = location.hash.replace(/^#\/?/, '').split('/');
-  markNav(name || 'home');
+  markNav(name === 'runs' ? 'sites' : name || 'home'); // a run belongs to its project
   try {
     if (!config.configured) { if (config.local) return await viewSetup(); app.innerHTML = '<div class="empty">The Mac has not been set up yet.</div>'; return; }
     document.body.classList.toggle('in-chat', name === 'ai' && !!param);
@@ -1763,7 +1714,7 @@ async function route() {
     else if (name === 'servers') await viewServers();
     else if (name === 'tasks') await viewTasks();
     else if (name === 'term') await viewTerminal(Number(param));
-    else if (name === 'runs') await (param ? viewRunDetail(Number(param)) : viewRuns());
+    else if (name === 'runs' && param) await viewRunDetail(Number(param));
     else if (name === 'ai') await (param ? viewAiDetail(Number(param)) : viewAiList());
     else if (name === 'settings') await viewSettings(param);
     else await viewHome();
@@ -1777,10 +1728,6 @@ async function route() {
 
 async function boot() {
   config = await api('/api/config');
-  $('#me').innerHTML = config.hosted ? `<span class="avatar c-accent">${ico('user')}</span>${esc(config.user || '')}`
-    : `<span class="avatar c-accent">${ico(config.local ? 'laptop' : 'phone')}</span>${esc(config.local ? 'This Mac' : config.device?.name || 'Phone')}`;
-  $('#me').title = config.machine || '';
-  $('#me').hidden = false;
   if (config.local && !config.configured) $$('#nav a').forEach((a) => { a.style.pointerEvents = 'none'; a.style.opacity = '.4'; });
   else $$('#nav a').forEach((a) => { a.style.pointerEvents = ''; a.style.opacity = ''; });
   route();

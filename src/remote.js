@@ -49,6 +49,23 @@ export async function tailscaleStatus() {
   } catch { return { installed: true, running: false, error: 'Unexpected tailscale output' }; }
 }
 
+// The https address Tailscale Serve gives a local address (`target`, such as http://100.x.y.z:8787/mcp), from what
+// `tailscale serve status --json` printed. `open` = Funnel is on for it, so it is reachable from the internet.
+export function servedAt(status, target) {
+  const bare = (u) => String(u || '').replace(/\/+$/, '');
+  for (const [hostPort, web] of Object.entries(status?.Web || {})) {
+    if (!status.TCP?.[hostPort.split(':').pop()]?.HTTPS) continue;
+    for (const [path, handler] of Object.entries(web?.Handlers || {})) {
+      if (bare(handler?.Proxy) === bare(target)) return { url: `https://${hostPort.replace(/:443$/, '')}${bare(path)}`, open: !!status.AllowFunnel?.[hostPort] };
+    }
+  }
+  return { url: '', open: false };
+}
+export async function tailscaleServedAt(target) {
+  const r = await ts(['serve', 'status', '--json']);
+  try { return servedAt(r.ok ? JSON.parse(r.stdout) : {}, target); } catch { return servedAt({}, target); }
+}
+
 export async function enableRemote(localPort) {
   const port = loadConfig().remote.port;
   const r = await ts(['serve', '--bg', `--https=${port}`, `http://127.0.0.1:${localPort}`], 60_000);

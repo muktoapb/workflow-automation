@@ -31,7 +31,7 @@ import { listTasks, addTask, updateTask, moveTask, removeTask, clearDone, getTas
 import { approveTask, watchTasks, reconcileTasks } from './taskagent.js';
 import * as mcp from './mcp.js';
 import * as login from './login.js';
-import { serverStatuses } from './status.js';
+import { serverStatuses, machineStatus } from './status.js';
 import { syncAgentFolders, syncStatus, parseTarget } from './agentsync.js';
 
 const PORT = Number(process.env.PORT || 4517);
@@ -367,6 +367,7 @@ app.get('/api/sites/:id/compare', h(async (req, res) => {
 // ---- servers (scan a VPS, find a website) ----------------------------------
 app.get('/api/servers', h(async (req, res) => res.json(await knownServers())));
 app.get('/api/servers/status', h(async (req, res) => res.json(await serverStatuses({ fresh: req.query.fresh === '1' }))));
+app.get('/api/machine', h(async (req, res) => res.json(await machineStatus({ fresh: req.query.fresh === '1' })))); // the machine MuktoOS runs on
 app.post('/api/servers', h(async (req, res) => res.status(201).json(await saveServer(req.body || {}))));
 app.post('/api/servers/delete', h(async (req, res) => { await deleteServer(req.body || {}); res.json({ ok: true }); }));
 app.post('/api/servers/test', h(async (req, res) => {
@@ -603,7 +604,11 @@ app.post('/api/ai/:id/restore', h(async (req, res) => {
 // ---- phone access ----------------------------------------------------------
 // The MCP server for the user's own AI agent (mcp.js). Its switch, port, token and what an approval through it
 // allows are changed only at this MuktoOS itself; the token is given out once, when it is made.
-const mcpInfo = async () => ({ ...mcp.mcpState(), dnsName: (await remote.tailscaleStatus()).dnsName || '' });
+const mcpInfo = async () => {
+  const m = mcp.mcpState();
+  const https = m.listening ? await remote.tailscaleServedAt(`http://${m.address}:${m.port}/mcp`) : { url: '', open: false };
+  return { ...m, dnsName: (await remote.tailscaleStatus()).dnsName || '', httpsUrl: https.url, httpsOpen: https.open };
+};
 app.get('/api/mcp', h(async (req, res) => res.json(await mcpInfo())));
 app.post('/api/mcp', localOnly, h(async (req, res) => {
   const b = req.body || {};

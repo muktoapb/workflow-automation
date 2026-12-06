@@ -9,6 +9,7 @@
 // no files, no commands, no settings.
 import crypto from 'node:crypto';
 import http from 'node:http';
+import net from 'node:net';
 import express from 'express';
 import { z } from 'zod';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
@@ -26,7 +27,8 @@ const VERSION = '1.0.0';
 const MAX_BODY = '256kb';
 const fail = (status, message) => { throw Object.assign(new Error(message), { status }); };
 
-// ---- the token: 32 random bytes, shown to the owner once; only its SHA-256 is kept
+// ---- the token: 32 random bytes written as 64 characters of 0-9 and a-f (no "-" or "_": a selection by hand or
+// another program's field cannot cut such a word short), shown to the owner once; only its SHA-256 is kept
 const sha = (text) => crypto.createHash('sha256').update(String(text)).digest();
 const envToken = () => process.env.MCP_API_TOKEN || '';
 export const hasToken = (cfg = loadConfig()) => !!(envToken() || cfg.mcp.tokenHash);
@@ -34,9 +36,36 @@ export function tokenOk(given, cfg = loadConfig()) {
   const want = envToken() ? sha(envToken()) : /^[0-9a-f]{64}$/.test(cfg.mcp.tokenHash) ? Buffer.from(cfg.mcp.tokenHash, 'hex') : null;
   return !!want && typeof given === 'string' && given.length > 0 && crypto.timingSafeEqual(sha(given), want); // constant time: two hashes of equal length
 }
+// Why a request may not come in, in words that never hold the token or any part of it: for the 401 answer and the
+// log. '' = it may come in. "Bearer" is read in any letter case, as HTTP says.
+const OTHER_SCHEMES = new Set(['basic', 'digest', 'token', 'apikey', 'api-key', 'key']);
+const OTHER_HEADERS = ['x-api-key', 'api-key', 'x-api-token', 'x-auth-token'];
+export function authProblem(headers, cfg = loadConfig()) {
+  const raw = String(headers.authorization ?? '').trim();
+  if (!raw) {
+    const other = OTHER_HEADERS.find((h) => headers[h]);
+    return `there is no Authorization header${other ? ` (the request carries "${other}" instead)` : ''}`;
+  }
+  const m = /^bearer\s+(\S.*)$/i.exec(raw);
+  if (!m) {
+    const scheme = /^([A-Za-z-]+)\s+\S/.exec(raw)?.[1].toLowerCase();
+    return `the Authorization header is not "Bearer <token>"${OTHER_SCHEMES.has(scheme) ? ` (it starts with "${scheme}")` : /\s/.test(raw) ? '' : ' (it is one word: "Bearer" and a space must come before the token)'}`;
+  }
+  const token = m[1];
+  if (/\s/.test(token)) return `the Authorization header has more than one word after "Bearer"${/^bearer\s/i.test(token) ? ' ("Bearer" is there twice)' : ''}`;
+  if (tokenOk(token, cfg)) return '';
+  if (!hasToken(cfg)) return 'no token has been made yet';
+  // A secret store's stand-in ("name:id") that the sending program never swapped for the real token: say so, naming
+  // only the part before the colon.
+  const standIn = /^([A-Za-z][A-Za-z0-9]{1,11}):/.exec(token)?.[1];
+  if (standIn) return `the Bearer value (${token.length} characters) is a placeholder ("${standIn}:…"), not a token: the program that sent the request did not put the real token in its place`;
+  // what came in, by kind only: enough to see a token that was cut short or is another program's key
+  const kind = /^[0-9a-f]+$/.test(token) ? '0-9 and a-f' : /^[A-Za-z0-9]+$/.test(token) ? 'letters and digits' : /^[A-Za-z0-9_-]+$/.test(token) ? 'letters, digits, "-" or "_"' : 'with other signs';
+  return `the Bearer token (${token.length} characters, ${kind}) is not the current token${envToken() ? '' : token.length === 64 && kind === '0-9 and a-f' ? ': it may be an older one, replaced by "Make a new token"' : ': a token made in Settings has 64 characters, 0-9 and a-f'}`;
+}
 export function newToken() {
   if (envToken()) fail(409, 'The token is set by MCP_API_TOKEN in the environment: change it there.');
-  const token = crypto.randomBytes(32).toString('base64url');
+  const token = crypto.randomBytes(32).toString('hex');
   updateConfig((c) => { c.mcp.tokenHash = sha(token).toString('hex'); });
   return token; // works from the next request on; the old one stops at once
 }
@@ -123,6 +152,17 @@ function buildTools(changed) {
   return server;
 }
 
+// Who is calling. A request that Tailscale Serve hands over (the https address) comes from this machine itself, and
+// Serve names the device it came from in X-Forwarded-For: that header is believed only then.
+export function callerOf(req) {
+  const peer = req.socket.remoteAddress || '';
+  if (peer && peer === req.socket.localAddress) {
+    const named = String(req.headers['x-forwarded-for'] || '').split(',').pop().trim();
+    if (net.isIP(named)) return named;
+  }
+  return peer;
+}
+
 function buildApp(changed) {
   const app = express();
   app.disable('x-powered-by');
@@ -131,14 +171,18 @@ function buildApp(changed) {
 
   app.get('/health', (req, res) => res.json({ name: 'muktoos-mcp', version: VERSION, status: 'ok' }));
   app.use('/mcp', (req, res, next) => {
-    const from = req.socket.remoteAddress || '';
+    const from = callerOf(req);
     const wait = requests.wait(from) || wrongTokens.wait(from);
     if (wait) return refuse(res, 429, 'Too many requests: wait and try again', { 'retry-after': String(wait) });
     requests.hit(from);
     // No browser is an MCP client of this server: a request sent by a web page is refused whatever it carries.
     if (req.headers.origin) return refuse(res, 403, 'Requests from web pages are refused');
-    const m = /^Bearer (\S+)$/.exec(req.headers.authorization || '');
-    if (!m || !tokenOk(m[1])) { wrongTokens.hit(from); return refuse(res, 401, 'Unauthorized: send "Authorization: Bearer <token>"', { 'www-authenticate': 'Bearer' }); }
+    const problem = authProblem(req.headers);
+    if (problem) {
+      wrongTokens.hit(from);
+      console.log(`[mcp] 401 for ${from}: ${problem}`); // what was wrong with the header, never what was in it
+      return refuse(res, 401, `Unauthorized: ${problem}. Send "Authorization: Bearer <token>".`, { 'www-authenticate': 'Bearer' });
+    }
     next();
   });
   app.post('/mcp', express.json({ limit: MAX_BODY }), async (req, res) => {

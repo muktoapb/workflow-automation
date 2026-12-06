@@ -22,7 +22,10 @@ PORT="${PORT:-4517}"
 
 # 1. MuktoOS over HTTPS, inside the tailnet only. Tailscale gets the certificate and passes the visitor's address on.
 tailscale serve --bg --https=443 "http://127.0.0.1:$PORT" >/dev/null
-tailscale serve status | head -3
+# The MCP server (Settings, off until turned on) at https://<this-server>/mcp too: an agent whose secret store puts the
+# token only into https requests needs it. Still inside the tailnet only, and the token is still required.
+tailscale serve --bg --https=443 --set-path /mcp "http://$(tailscale ip -4 | head -1):${MCP_PORT:-8787}/mcp" >/dev/null
+tailscale serve status | head -4
 
 # 2. The firewall: nothing comes in from the internet except Tailscale's own encrypted port.
 command -v ufw >/dev/null || { apt-get update -q && apt-get install -y -q ufw; }

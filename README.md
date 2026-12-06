@@ -42,7 +42,7 @@ press **SSH test**, then run **Check** once so the WordPress path is found.
 | AI | `src/ai/*` | Claude Code CLI headless; only the app's MCP tools; plan → approval → backup → change |
 | Phone | `src/remote.js`, `src/push.js` | `tailscale serve` on :8443, device approval on the Mac, web push |
 | Hosted | `src/login.js`, `scripts/hosted/` | Optional: MuktoOS on a server behind HTTPS, one owner login (see "On a server") |
-| Server status | `src/status.js` | Home shows each server's load, memory, disk and uptime; one look-only command over SSH |
+| Server status | `src/status.js` | The Servers page shows each server's load, memory, disk and uptime (one look-only command over SSH); Home shows the machine MuktoOS runs on, in more detail |
 | UI | `public/` | Plain JS, hash router, no build |
 | Mac app | `scripts/mac/main.swift` | WKWebView window; starts/stops the server |
 
@@ -111,15 +111,20 @@ The AI never runs commands. In a Mac session it can *suggest* one (`suggest_comm
 **Run it** button and nothing runs until you click. Afterwards the AI reads the output (`command_output`)
 to check its work or fix errors.
 
-### Home and Runs
+### Home and Servers
 
-**Home** shows what is waiting for you, the numbers, AI usage and a **Servers** part: one card per server with
-online or not reachable, CPU load, memory, disk and how long it has been running. It is read with one look-only
-command over SSH (`src/status.js`), kept for a minute, and refreshed every minute while Home is open.
+**Home** shows what is waiting for you, the numbers, AI usage and the machine MuktoOS itself runs on (**This Mac**,
+or **This server** on a server copy): CPU load over 1, 5 and 15 minutes, memory, swap, disk, the system and processor,
+how long it and MuktoOS have been running, and the five programs that hold the most memory (their names only).
+It is read on the machine itself, kept for a minute, and refreshed every minute while Home is open.
+
+**Servers** shows one card per server you added: online or not reachable, CPU load, memory, disk and how long it has
+been running, with its projects and its buttons (AI chat, SSH test, Scan, Rename). It is read with one look-only
+command over SSH (`src/status.js`), kept for a minute, and refreshed every minute while the page is open.
 A value a server does not report (shared hosting often hides load and disk) shows as a dash.
 
-**Runs** in the menu is where you do one thing on many projects (update WordPress, deploy, check, clear cache):
-pick tags, choose the action, press Start. The history of every run is on the same page.
+A run (update WordPress, deploy, check, clear cache) is started from a project's page and has a page of its own with
+its log; a project's page lists its recent runs.
 
 ### Tasks: a board the AI works from
 
@@ -156,10 +161,10 @@ Model Context Protocol. It is off until you turn it on. The code is `src/mcp.js`
 
 | | |
 |---|---|
-| Endpoint | `POST http://<tailscale-address>:8787/mcp` (the Tailscale IPv4 address or the MagicDNS name) |
+| Endpoint | `POST http://<tailscale-address>:8787/mcp` (the Tailscale IPv4 address or the MagicDNS name), or `POST https://<magicdns-name>/mcp` through Tailscale Serve (see *The https address*) |
 | Transport | Streamable HTTP, stateless: JSON-RPC 2.0 in, plain `application/json` out. No session, no event stream; `GET /mcp` is 405 |
 | Protocol versions | 2025-11-25, 2025-06-18, 2025-03-26 |
-| Sign-in | `Authorization: Bearer <token>` on every request, `initialize` too; 401 without it |
+| Sign-in | `Authorization: Bearer <token>` on every request, `initialize` too; 401 without it, and the answer says what was wrong with the header |
 | Health check | `GET /health`, no token: `{"name":"muktoos-mcp","version":"…","status":"ok"}` |
 
 **Tools.** `list_projects`, `list_tasks`, `get_task`, `add_task`, `update_task`, `delete_task`, `list_ai_options`
@@ -172,7 +177,7 @@ button: give it to the agent through the agent's own secret settings, never in a
 SHA-256, so it cannot show it again. The page then shows the address to give the agent.
 
 **A new token (rotation).** **Make a new token**: the old one stops working with the next request, no restart needed.
-The token is 32 random bytes and is compared in constant time.
+The token is 32 random bytes, written as 64 characters of 0-9 and a-f, and is compared in constant time.
 
 **What an approval allows.** *When the agent approves a task* is your standing choice, and only you can change it (at the
 Mac itself, or signed in on a server copy):
@@ -185,12 +190,30 @@ domain. Plain HTTP is fine here: Tailscale encrypts the traffic between your dev
 so the IP address and the MagicDNS name both work; a request that carries an `Origin` header (one sent by a web page)
 is refused. If Tailscale is not up yet when MuktoOS starts, it tries again every half minute.
 
+**The https address.** Some agents keep the token in a secret store of their own and send a stand-in for it, which
+their platform swaps for the real token on the way out, and some platforms do that swap only in https requests. Over
+plain http the stand-in itself then arrives here, and the answer is 401 "… is a placeholder, not a token". For such an
+agent, let Tailscale Serve carry the MCP address over https, still inside the tailnet only (never Funnel):
+
+```bash
+tailscale serve --bg --https=443 --set-path /mcp "http://$(tailscale ip -4 | head -1):8787/mcp"
+```
+
+The agent then uses `https://<magicdns-name>/mcp`, and Settings shows that address first. `scripts/hosted/tailscale-only.sh`
+does this on a server copy. Take it away with `tailscale serve --https=443 --set-path /mcp off`. If you change the MCP
+port, run the command again with the new port. Settings warns if Funnel is on for that address.
+
 **Firewall and Tailscale ACLs.** The port must be reachable on the Tailscale interface only. On a server set up with
 `scripts/hosted/setup.sh` behind `ufw`, "allow in on tailscale0" plus "deny incoming" already does that: no new rule.
 If your tailnet uses ACLs, allow the agent's device to reach this machine on TCP 8787 and nothing more.
 
 **Limits.** 240 requests a minute per caller address; after 10 wrong tokens from one address that address waits up to
-5 minutes (429 with `Retry-After`); a request body is at most 256 KB.
+5 minutes (429 with `Retry-After`); a request body is at most 256 KB. Through the https address the caller is the
+device Tailscale Serve names, so the limits stay per device.
+
+**The log.** What the agent did (`[mcp] add_task #12`) and every refused sign-in with its reason and the caller's
+address (`[mcp] 401 for 100.x.y.z: the Bearer token (38 characters, …) is not the current token`): how long the value
+was and of what kind, never the value.
 
 **Environment variables** (optional; they win over Settings). Without them everything is set in Settings.
 
@@ -198,7 +221,7 @@ If your tailnet uses ACLs, allow the agent's device to reach this machine on TCP
 |---|---|
 | `MCP_HOST` | The address to listen on instead of the Tailscale address MuktoOS finds itself. With `0.0.0.0` your firewall must keep the public internet and the LAN out |
 | `MCP_PORT` | The port (default 8787; also in Settings) |
-| `MCP_API_TOKEN` | The bearer token, instead of one made in Settings: at least 32 random bytes, for example from `openssl rand -base64 32`. To rotate it, change the variable and restart MuktoOS |
+| `MCP_API_TOKEN` | The bearer token, instead of one made in Settings: at least 32 random bytes, for example from `openssl rand -hex 32`. To rotate it, change the variable and restart MuktoOS |
 
 In development: `MCP_PORT=8797 npm start`, then turn the server on in Settings. In production the variables go into the
 service (`Environment=` lines of the systemd unit, in a file only root can read) or are left out; never into the repository.
@@ -223,7 +246,8 @@ service (`Environment=` lines of the systemd unit, in a file only root can read)
 |---|---|
 | Connection refused, or it hangs | Is the MCP server on in Settings, and does the section say "On"? Is Tailscale running on both devices (`tailscale status`)? Use the Tailscale address, not `127.0.0.1` or the public address. Try `curl http://<tailscale-address>:8787/health` from the agent's device |
 | "On, but not reachable" in Settings | The line under it says why: Tailscale is not running, or the port is taken (set another port) |
-| 401 | No `Authorization: Bearer <token>` header, or the token is not the newest one. Make a new token and give it to the agent |
+| 401 | The answer and the log (`[mcp] 401 for …`) say which: no `Authorization: Bearer <token>` header, a header in another form, or a token that is not the current one (make a new token and give it to the agent) |
+| 401 "… is a placeholder, not a token" | The agent's platform did not put the real token in place of its stand-in. Give the agent the https address (see *The https address*) |
 | 429 | Too many requests, or too many wrong tokens from that device: wait the seconds in `Retry-After` |
 | 403 "Requests from web pages are refused" | The client sends an `Origin` header: use an MCP client, not a browser page |
 | 406 or 415 | Send `Accept: application/json, text/event-stream` and `Content-Type: application/json` |

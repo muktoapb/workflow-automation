@@ -221,7 +221,7 @@ html, body { background: var(--page); }
   html { -webkit-text-size-adjust: 100%; }
   body { font-size: 15px; -webkit-tap-highlight-color: transparent; }
   header.top { padding: 8px 16px; }
-  .search, .me, nav.menu .logo { display: none; } /* desktop only */
+  .search, nav.menu .logo { display: none; } /* desktop only */
   nav.menu { left: 0; right: 0; bottom: 0; border-radius: 0; padding: 6px 4px calc(6px + env(safe-area-inset-bottom)); gap: 0;
     background: rgba(249,249,249,.92); backdrop-filter: blur(20px); -webkit-backdrop-filter: blur(20px); box-shadow: none; border-top: 1px solid var(--z200); justify-content: space-around; }
   nav.menu a { flex: 1; display: flex; flex-direction: column; align-items: center; gap: 2px; padding: 4px 0; font-size: 10px; font-weight: 500; color: var(--z500); border-radius: 0; }
@@ -343,11 +343,15 @@ html, body { background: var(--page); }
   .search input { flex: 1; min-width: 0; width: auto; border: 0; padding: 0; border-radius: 0; background: none; box-shadow: none; outline: 0; font-size: 13.5px; -webkit-appearance: none; }
   .search:focus-within { box-shadow: 0 0 0 3px var(--accent-soft); color: var(--accent); }
   .conn { height: 40px; padding: 0 14px; border-radius: 999px; background: #fff; font-weight: 500; }
-  .me { display: flex; align-items: center; gap: 10px; padding-right: 10px; font-weight: 600; white-space: nowrap; }
-  .me .avatar { border-radius: 50%; background: #fff; }
   main { padding: 20px 24px 32px; }
   .filters input[type=search] { display: none; } /* the search bar on top does this */
-  .chat-main .msgs { max-height: max(240px, calc(100dvh - 358px)); } /* the whole chat fits in the panel */
+  /* a chat fills the window: the side panel (plan, backups, report) and the messages each scroll inside */
+  body.in-chat main { height: 100%; min-height: 520px; display: flex; flex-direction: column; } /* in a very low window the page scrolls instead */
+  .chat { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+  .chat-body { flex: 1; min-height: 0; grid-template-columns: clamp(340px, 38%, 480px) minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); }
+  .chat-body > #side { overflow: auto; overscroll-behavior: contain; }
+  .chat-main { min-height: 0; }
+  .chat-main .msgs { max-height: none; min-height: 0; }
 }
 
 /* task board: three columns of cards */
@@ -393,11 +397,21 @@ html, body { background: var(--page); }
   #tstatus button { flex: 1; padding: 10px 0; }
 }
 
-/* ---- Home: server status ---- */
-.srvs { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 12px; }
-.srvs > .empty { grid-column: 1 / -1; }
-.srv { display: grid; gap: 12px; align-content: start; background: #fff; border-radius: 16px; padding: 14px 16px; color: inherit; text-decoration: none; min-width: 0; box-shadow: 0 1px 2px rgba(64,52,150,.05); }
-.srv:hover { box-shadow: 0 8px 22px rgba(64,52,150,.1); }
+/* ---- how a machine is doing: one card per server on the Servers page, this machine on Home ---- */
+.srvs { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(360px, 100%), 1fr)); gap: 12px; }
+.srv { display: flex; flex-direction: column; gap: 12px; background: #fff; border-radius: 16px; padding: 14px 16px; min-width: 0; box-shadow: 0 1px 2px rgba(64,52,150,.05); }
+.srv-live { display: grid; gap: 10px; align-content: start; }
+.srv-acts { gap: 6px; margin-top: auto; } /* the buttons line up along the bottom of a row of cards */
+.machine { display: grid; gap: 16px; grid-template-columns: minmax(0, 1fr); }
+.machine .item-main { flex: 1 1 220px; min-width: 0; } /* on a narrow screen "as of" goes to the next line */
+.machine .srv-m .small:last-child { white-space: normal; }
+.tops .nowrap { white-space: nowrap; flex: none; }
+.srv-ms.four { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.mfacts { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(240px, 100%), 1fr)); gap: 10px 18px; }
+.mfacts > div { display: grid; gap: 2px; align-content: start; min-width: 0; overflow-wrap: anywhere; }
+.tops { display: grid; gap: 5px; }
+.tops .mono { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+@media (max-width: 760px) { .srv-ms.four { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 .srv .item-main { min-width: 0; } .srv .item-main .mono { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: block; }
 .srv-ms { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; }
 .srv-m { display: grid; gap: 4px; align-content: start; min-width: 0; }
