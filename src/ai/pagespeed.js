@@ -10,7 +10,14 @@ export async function pagespeed(url, strategy = 'mobile') {
   if (key) u.searchParams.set('key', key);
   const res = await fetch(u, { signal: AbortSignal.timeout(120_000) });
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(`PageSpeed ${res.status}: ${data.error?.message || 'request failed'}`);
+  if (!res.ok) {
+    // Without a key every user in the world shares one small daily allowance, which is usually used up.
+    if (res.status === 429 && !key) {
+      throw new Error('PageSpeed 429: Google\'s shared allowance for requests without a key is used up for today. '
+        + 'Speed tests need the user\'s own free PageSpeed API key: MuktoOS → Settings → "Claude & PageSpeed" → PageSpeed API key.');
+    }
+    throw new Error(`PageSpeed ${res.status}: ${data.error?.message || 'request failed'}`);
+  }
   const lh = data.lighthouseResult || {};
   const a = lh.audits || {};
   const val = (id) => a[id]?.displayValue ?? null;

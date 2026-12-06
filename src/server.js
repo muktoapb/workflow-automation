@@ -13,20 +13,30 @@ import { normalizeSite, parseImport, upsertSites } from './sites.js';
 import { runner, startRun, stopRun, stopAll } from './runner.js';
 import { spacesConfigured, listZips } from './spaces.js';
 import { listLocalZips, localZipDir, ensureLocalZipDir } from './localzips.js';
+import { parseWebZipUrl, syncWebZips, cachedWebZips } from './webzips.js';
 import { agentDir, projectsDir, syncAgentDir, scheduleAgentDirSync } from './agentdir.js';
 import { aiBus } from './ai/events.js';
 import * as ai from './ai/manager.js';
 import { claudeLimits, refreshClaudeLimits, agyLimits, codexLimits } from './usage.js';
 import { runTool, restoreBackup, cleanBackups, deleteBackup } from './ai/tools.js';
+import { SHOTS_DIR } from './ai/screenshot.js';
+import { pagespeed } from './ai/pagespeed.js';
 import * as remote from './remote.js';
 import { normalizeServer, knownServers, saveServer, deleteServer, scanServer, addFromServer, findSite } from './servers.js';
 import { TYPES } from './projects.js';
 import { pickFolder, inspectLocal, compareWithServer, diffLocal } from './local.js';
 import { procBus, runCommand, stopCommand, listCommands, commandOutput, suggestedCommands, stopAllCommands, runningCommands } from './procs.js';
 import { vapidPublicKey, saveSubscription, pushAll } from './push.js';
+import { listTasks, addTask, updateTask, moveTask, removeTask, clearDone, getTask, addTaskImages, removeTaskImage, taskImagePath, taskDir } from './tasks.js';
+import { approveTask, watchTasks, reconcileTasks } from './taskagent.js';
+import * as mcp from './mcp.js';
+import * as login from './login.js';
+import { serverStatuses } from './status.js';
+import { syncAgentFolders, syncStatus, parseTarget } from './agentsync.js';
 
 const PORT = Number(process.env.PORT || 4517);
 const APP_MODE = process.env.APP_MODE === '1';
+const HOSTED = login.HOSTED; // on a server, behind a web server with HTTPS: every visitor signs in
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const LOOPBACK = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
 ai.setAppApi(`http://127.0.0.1:${PORT}`);
@@ -55,7 +65,9 @@ app.use((req, res, next) => {
     try { ok = new URL(origin).host === req.headers.host; } catch {}
     if (!ok) return res.sendStatus(403); // cross-site request (CSRF)
   }
-  if (isLocalRequest(req)) { req.local = true; return next(); }
+  req.direct = isLocalRequest(req); // came straight from this machine, not through anything in front
+  if (HOSTED) return hostedAccess(req, res, next);
+  if (req.direct) { req.local = true; return next(); }
   if (!loadConfig().remote.enabled) return res.status(403).send('Phone access is off');
   // Only tailscale serve can reach us from a non-local client; require its header.
   if (!LOOPBACK.has(req.socket.remoteAddress) || !req.headers['tailscale-user-login']) return res.sendStatus(403);
@@ -66,12 +78,36 @@ app.use((req, res, next) => {
   return res.redirect('/link');
 });
 
-const localOnly = (req, res, next) => (req.local ? next() : res.status(403).json({ error: 'Only allowed on the Mac itself' }));
-const who = (req) => (req.device ? `${req.device.name} (${MACHINE})` : MACHINE);
+// Hosted: the web server in front (Caddy) passes on every visitor from the internet, so coming from this
+// machine proves nothing. Only a signed-in browser gets in, and it is the owner: `req.local` is set for it.
+// The AI's tool calls are the one exception; they come straight from this machine and carry the app's own token.
+const LOGIN_ALLOWED = new Set(['/login', '/login.html', '/styles.css', '/manifest.webmanifest', '/sw.js', '/api/login', '/api/login/state', '/api/login/setup',
+  '/icons/icon-192.png', '/icons/icon-512.png', '/icons/apple-touch-icon.png', '/icons/maskable-512.png']);
+function hostedAccess(req, res, next) {
+  res.set('strict-transport-security', 'max-age=31536000');
+  if (req.path === '/api/ai/tool') return next();
+  const session = login.sessionFromCookie(req);
+  if (session) {
+    if (session.renew) res.set('set-cookie', login.sessionCookie(session.token));
+    req.session = session; req.local = true;
+    return next();
+  }
+  if (LOGIN_ALLOWED.has(req.path)) return next();
+  if (req.path.startsWith('/api/')) return res.status(401).json({ error: 'Sign in first', code: 'LOGIN' });
+  return res.redirect('/login');
+}
+// The visitor's address as the web server in front reports it (it sets the header itself; the last entry is its own).
+const clientIp = (req) => String(req.headers['x-forwarded-for'] || '').split(',').pop().trim() || req.socket.remoteAddress;
+const visitor = (req) => ({ ip: clientIp(req), userAgent: req.headers['user-agent'] });
 
-// Chat messages may carry attached files (base64); everything else stays small.
+const localOnly = (req, res, next) => (req.local ? next() : res.status(403).json({ error: 'Only allowed on the Mac itself' }));
+// What needs the Mac's own screen or folders (Finder, the folder picker, Terminal buttons, linking a phone).
+const macOnly = (req, res, next) => (HOSTED ? res.status(400).json({ error: 'Only in MuktoOS on the Mac' }) : localOnly(req, res, next));
+const who = (req) => (req.session ? `${req.session.username} (${MACHINE})` : req.device ? `${req.device.name} (${MACHINE})` : MACHINE);
+
+// Chat messages and task cards may carry attached files (base64); everything else stays small.
 const jsonSmall = express.json({ limit: '2mb' }), jsonImages = express.json({ limit: '150mb' });
-app.use((req, res, next) => (/^\/api\/ai\/\d+\/message$/.test(req.path) ? jsonImages : jsonSmall)(req, res, next));
+app.use((req, res, next) => (/^\/api\/(ai\/\d+\/message|board|board\/\d+\/images)$/.test(req.path) ? jsonImages : jsonSmall)(req, res, next));
 // Any change to projects or servers refreshes the agent folders (AGENTS.md, .env) shortly after.
 app.use((req, res, next) => {
   if (req.method !== 'GET' && /^\/api\/(sites|servers|config)\b/.test(req.path) && !/\/(commands|test|scan)\b/.test(req.path)) {
@@ -89,7 +125,7 @@ const id = (req) => {
 
 // ---- AI tool endpoint (called by the MCP bridge) --------------------------
 app.post('/api/ai/tool', h(async (req, res) => {
-  if (!req.local || req.headers['x-app-token'] !== ai.APP_TOKEN) return res.status(403).json({ error: 'Forbidden' });
+  if (!req.direct || req.headers['x-app-token'] !== ai.APP_TOKEN) return res.status(403).json({ error: 'Forbidden' });
   try {
     const text = await runTool(Number(req.body.sessionId), String(req.body.name), req.body.input);
     res.json({ text });
@@ -98,14 +134,36 @@ app.post('/api/ai/tool', h(async (req, res) => {
   }
 }));
 
+// ---- sign-in (hosted only) -------------------------------------------------
+if (HOSTED) {
+  app.get('/login', (req, res) => res.sendFile(path.join(ROOT, 'public', 'login.html')));
+  app.get('/api/login/state', (req, res) => res.json({ setup: !login.hasLogin(), signedIn: !!req.session, user: req.session?.username || null, browsers: req.session ? login.sessionCount() : undefined }));
+  app.post('/api/login', h(async (req, res) => {
+    res.set('set-cookie', login.sessionCookie(await login.signIn(req.body || {}, visitor(req)))).json({ ok: true });
+  }));
+  app.post('/api/login/setup', h(async (req, res) => {
+    res.set('set-cookie', login.sessionCookie(await login.createLogin(req.body || {}, visitor(req)))).json({ ok: true });
+  }));
+  app.post('/api/logout', (req, res) => { login.signOut(req.session); res.set('set-cookie', login.noCookie).json({ ok: true }); });
+  app.post('/api/login/others', (req, res) => res.json({ signedOut: login.signOutOthers(req.session) }));
+  app.post('/api/login/password', h(async (req, res) => { await login.changePassword(req.body || {}, req.session, visitor(req)); res.json({ ok: true }); }));
+}
+
 // ---- config / setup --------------------------------------------------------
 app.get('/api/config', h(async (req, res) => {
-  res.json({ ...publicConfig(), machine: MACHINE, local: !!req.local, device: req.device ? { id: req.device.id, name: req.device.name } : null,
+  res.json({ ...publicConfig(), machine: MACHINE, local: !!req.local, hosted: HOSTED, user: req.session?.username || null, device: req.device ? { id: req.device.id, name: req.device.name } : null,
     publicKey: publicKey(), spacesConfigured: spacesConfigured() });
 }));
 
 app.post('/api/config', localOnly, h(async (req, res) => {
   const b = req.body || {};
+  if (typeof b.agentSync === 'string' && b.agentSync.trim() && !parseTarget(b.agentSync)) {
+    throw Object.assign(new Error('Sync agent folders with: write the SSH login as user@host'), { status: 400 });
+  }
+  const webUrl = typeof b.webZips?.url === 'string' ? b.webZips.url.trim() : null;
+  if (webUrl && !parseWebZipUrl(webUrl)) {
+    throw Object.assign(new Error('Web address for zips: write it as https://your-domain/folder/ (the username and password go in their own fields)'), { status: 400 });
+  }
   if (typeof b.databaseUrl === 'string' && b.databaseUrl && !b.databaseUrl.includes('••••')) {
     if (!/^postgres(ql)?:\/\//.test(b.databaseUrl)) throw Object.assign(new Error('Database URL must start with postgres://'), { status: 400 });
     try { await testConnection(b.databaseUrl); } catch (e) {
@@ -140,8 +198,19 @@ app.post('/api/config', localOnly, h(async (req, res) => {
     }
     if (typeof b.psiKey === 'string' && b.psiKey && !b.psiKey.includes('…')) c.psiKey = b.psiKey.trim();
     if (typeof b.localZipDir === 'string') c.localZipDir = b.localZipDir.trim();
+    if (webUrl !== null) {
+      const w = c.webZips, next = webUrl ? parseWebZipUrl(webUrl) : null, before = parseWebZipUrl(w.url);
+      if (typeof b.webZips.user === 'string') w.user = b.webZips.user.trim();
+      if (typeof b.webZips.password === 'string' && b.webZips.password) w.password = b.webZips.password;
+      // a saved password belongs to one site: it is never sent to another one
+      else if (next?.origin !== before?.origin) w.password = '';
+      if (!next || !w.user) { w.password = ''; if (!next) w.user = ''; }
+      w.url = next ? next.href : '';
+    }
     if (typeof b.projectsDir === 'string') c.projectsDir = b.projectsDir.trim();
+    if (typeof b.agentSync === 'string' && !HOSTED) c.agentSync = b.agentSync.trim();
   });
+  if (webUrl === '') await syncWebZips({ force: true }); // no address any more: its copies go too
   if (loadConfig().databaseUrl) await ready();
   res.json(publicConfig());
 }));
@@ -150,12 +219,29 @@ app.get('/api/premium', h(async (req, res) => {
   const z = await listLocalZips();
   res.json({ dir: localZipDir(), files: z.files });
 }));
-app.post('/api/premium/open', localOnly, h(async (req, res) => {
+// The zips at your web address: the copies kept here and the last check. POST asks the address now (it can take
+// a while the first time: every zip is fetched once).
+const webZipsNow = async () => {
+  const z = await cachedWebZips();
+  return { files: z.files, status: z.status };
+};
+app.get('/api/premium/web', h(async (req, res) => res.json(await webZipsNow())));
+app.post('/api/premium/web', localOnly, h(async (req, res) => {
+  const status = await syncWebZips({ force: true });
+  if (status.off) throw Object.assign(new Error('No web address is saved yet: fill it in and save first'), { status: 409 });
+  res.json(await webZipsNow());
+}));
+app.post('/api/premium/open', macOnly, h(async (req, res) => {
   const dir = ensureLocalZipDir();
   if (process.platform === 'darwin') spawn('open', [dir], { stdio: 'ignore' }).unref();
   res.json({ dir });
 }));
 
+// One real speed test of a neutral page, so a newly saved key can be tried without starting a chat.
+app.post('/api/pagespeed/test', localOnly, h(async (req, res) => {
+  try { const r = await pagespeed('https://example.com/', 'mobile'); res.json({ ok: true, score: r.score }); }
+  catch (e) { res.status(502).json({ error: e.message }); }
+}));
 app.post('/api/spaces/test', localOnly, h(async (req, res) => {
   const zips = await listZips();
   res.json({ plugins: zips.plugins.size, themes: zips.themes.size, sample: [...zips.plugins.values(), ...zips.themes.values()].slice(0, 10) });
@@ -221,7 +307,7 @@ app.post('/api/sites/:id/test', h(async (req, res) => {
 }));
 
 // ---- Mac project folders -----------------------------------------------------
-app.post('/api/local/pick', localOnly, h(async (req, res) => {
+app.post('/api/local/pick', macOnly, h(async (req, res) => {
   const dir = await pickFolder();
   res.json(dir ? await inspectLocal(dir) : { cancelled: true });
 }));
@@ -242,7 +328,7 @@ app.get('/api/sites/:id/commands', h(async (req, res) => {
   if (!site) return res.status(404).json({ error: 'Not found' });
   res.json({ commands: listCommands(site.id), suggested: site.local_path ? suggestedCommands(site.local_path) : [], local: !!req.local });
 }));
-app.post('/api/sites/:id/commands', localOnly, h(async (req, res) => {
+app.post('/api/sites/:id/commands', macOnly, h(async (req, res) => {
   const { rows: [site] } = await q('SELECT * FROM sites WHERE id=$1', [id(req)]);
   if (!site) return res.status(404).json({ error: 'Not found' });
   res.status(201).json(runCommand(site, req.body?.command, req.body?.by === 'ai' ? 'you (AI suggestion)' : 'you'));
@@ -252,10 +338,10 @@ app.get('/api/commands/:cid', h(async (req, res) => {
   if (!p) return res.status(404).json({ error: 'Not found' });
   res.json(p);
 }));
-app.post('/api/commands/:cid/stop', localOnly, h(async (req, res) => res.json({ ok: stopCommand(req.params.cid) })));
+app.post('/api/commands/:cid/stop', macOnly, h(async (req, res) => res.json({ ok: stopCommand(req.params.cid) })));
 
 // The project's agent folder (AGENTS.md, WORKLOG.md, .env): open it in Finder or Terminal.
-app.post('/api/sites/:id/agent-folder', localOnly, h(async (req, res) => {
+app.post('/api/sites/:id/agent-folder', macOnly, h(async (req, res) => {
   const { rows: [site] } = await q('SELECT * FROM sites WHERE id=$1', [id(req)]);
   if (!site) return res.status(404).json({ error: 'Not found' });
   if (!site.hostname) return res.status(409).json({ error: 'Agent folders are for projects on a server; this project already has its Mac folder.' });
@@ -265,6 +351,12 @@ app.post('/api/sites/:id/agent-folder', localOnly, h(async (req, res) => {
   res.json({ dir });
 }));
 app.get('/api/agent-folders', h(async (req, res) => res.json({ dir: projectsDir() })));
+// Keeping the agent folders the same as on another MuktoOS (agentsync.js). The Mac does the work.
+app.get('/api/agent-sync', h(async (req, res) => res.json(syncStatus())));
+app.post('/api/agent-sync', macOnly, h(async (req, res) => {
+  if (!loadConfig().agentSync) return res.status(409).json({ error: 'First save the SSH login of the other MuktoOS' });
+  res.json(await syncAgentFolders());
+}));
 
 app.get('/api/sites/:id/compare', h(async (req, res) => {
   const { rows: [site] } = await q('SELECT * FROM sites WHERE id=$1', [id(req)]);
@@ -274,6 +366,7 @@ app.get('/api/sites/:id/compare', h(async (req, res) => {
 
 // ---- servers (scan a VPS, find a website) ----------------------------------
 app.get('/api/servers', h(async (req, res) => res.json(await knownServers())));
+app.get('/api/servers/status', h(async (req, res) => res.json(await serverStatuses({ fresh: req.query.fresh === '1' }))));
 app.post('/api/servers', h(async (req, res) => res.status(201).json(await saveServer(req.body || {}))));
 app.post('/api/servers/delete', h(async (req, res) => { await deleteServer(req.body || {}); res.json({ ok: true }); }));
 app.post('/api/servers/test', h(async (req, res) => {
@@ -347,20 +440,20 @@ app.post('/api/runs/:id/stop', h(async (req, res) => {
 
 // ---- AI sessions -----------------------------------------------------------
 app.get('/api/ai', h(async (req, res) => {
-  const { rows } = await q(`SELECT a.*, COALESCE(s.domain, 'This Mac') AS domain FROM ai_sessions a LEFT JOIN sites s ON s.id=a.site_id ORDER BY a.updated_at DESC LIMIT 100`);
+  const { rows } = await q(`SELECT a.*, COALESCE(s.domain, a.host->>'name', a.host->>'hostname', 'This Mac') AS domain FROM ai_sessions a LEFT JOIN sites s ON s.id=a.site_id ORDER BY a.updated_at DESC LIMIT 100`);
   res.json(rows.map((r) => ({ ...r, working: ai.isWorking(r.id) })));
 }));
 
 app.post('/api/ai', h(async (req, res) => {
   if (req.body?.workspace === 'computer' && !req.local) return res.status(403).json({ error: 'A chat for the whole Mac can only be started at the Mac itself. You can continue it from here afterwards.' });
-  const s = await ai.createSession({ siteId: Number(req.body?.siteId), kind: String(req.body?.kind), startedBy: who(req), workspace: req.body?.workspace || 'server', engine: req.body?.engine || loadConfig().aiEngine });
+  const s = await ai.createSession({ siteId: Number(req.body?.siteId), kind: String(req.body?.kind), startedBy: who(req), workspace: req.body?.workspace || 'server', server: req.body?.server, engine: req.body?.engine || loadConfig().aiEngine });
   if (s.kind !== 'chat') await ai.send(s.id, null, { startedBy: who(req) });
   res.status(201).json(s);
 }));
 
 app.get('/api/ai/:id', h(async (req, res) => {
   const sid = id(req);
-  const { rows: [session] } = await q(`SELECT a.*, COALESCE(s.domain, 'This Mac') AS domain, s.type, COALESCE(s.local_path, CASE WHEN a.workspace='computer' THEN $2 END) AS local_path
+  const { rows: [session] } = await q(`SELECT a.*, COALESCE(s.domain, a.host->>'name', a.host->>'hostname', 'This Mac') AS domain, s.type, COALESCE(s.local_path, CASE WHEN a.workspace='computer' THEN $2 END) AS local_path
     FROM ai_sessions a LEFT JOIN sites s ON s.id=a.site_id WHERE a.id=$1`, [sid, os.homedir()]);
   if (!session) return res.status(404).json({ error: 'Not found' });
   const { rows: messages } = await q('SELECT * FROM ai_messages WHERE session_id=$1 ORDER BY id', [sid]);
@@ -378,17 +471,26 @@ app.post('/api/ai/:id/message', h(async (req, res) => {
 }));
 const uploadPath = (req) => (/^[\w.-]+$/.test(req.params.name) && !req.params.name.startsWith('.') ? path.join(ai.uploadsDir(id(req)), req.params.name) : null);
 app.get('/api/ai/:id/uploads/:name', h(async (req, res) => {
-  const file = uploadPath(req);
-  if (!file) return res.status(400).end();
+  if (!uploadPath(req)) return res.status(400).end();
   // Only images are shown in the page; anything else downloads, so an attached HTML or SVG can never run as MuktoOS.
   const headers = { 'Cache-Control': 'private, max-age=86400', 'X-Content-Type-Options': 'nosniff',
     ...(ai.isImageName(req.params.name) ? {} : { 'Content-Type': 'application/octet-stream', 'Content-Disposition': 'attachment' }) };
-  res.sendFile(file, { headers }, (err) => { if (err && !res.headersSent) res.status(404).end(); });
+  // Sent relative to the chat's folder: the settings folder (~/.muktoos) starts with a dot, and a full path through
+  // a dot-folder is refused by sendFile.
+  res.sendFile(req.params.name, { root: ai.uploadsDir(id(req)), headers }, (err) => { if (err && !res.headersSent) res.status(404).end(); });
 }));
-app.post('/api/ai/:id/uploads/:name/reveal', localOnly, h(async (req, res) => {
+app.post('/api/ai/:id/uploads/:name/reveal', macOnly, h(async (req, res) => {
   const file = uploadPath(req);
   if (!file || !fs.existsSync(file)) return res.status(404).json({ error: 'File not found' });
   execFileCb('open', ['-R', file], () => {});
+  res.json({ ok: true });
+}));
+
+// Show the kept copy of a screenshot in Finder.
+app.post('/api/ai/:id/shots/:name/reveal', macOnly, h(async (req, res) => {
+  const { rows: [m] } = await q(`SELECT data->>'saved' AS saved FROM ai_messages WHERE session_id=$1 AND data->>'type'='screenshot' AND data->>'file'=$2 LIMIT 1`, [id(req), String(req.params.name)]);
+  if (!m?.saved || !m.saved.startsWith(SHOTS_DIR + path.sep) || !fs.existsSync(m.saved)) return res.status(404).json({ error: 'That copy is no longer in the screenshots folder' });
+  execFileCb('open', ['-R', m.saved], () => {});
   res.json({ ok: true });
 }));
 
@@ -411,8 +513,35 @@ app.delete('/api/ai/:id/backups/:bid', h(async (req, res) => {
 const cleanOldBackups = () => cleanBackups({ olderThanDays: loadConfig().backupKeepDays });
 app.post('/api/backups/clean', localOnly, h(async (req, res) => res.json(await cleanOldBackups())));
 // Home dashboard: plan limits, what needs attention, recent chats and recently worked projects.
+// ---- task board --------------------------------------------------------------
+// Every change tells the open pages (Mac and phones) to load the board again.
+const tasksChanged = (res, body, code = 200) => { broadcast('tasks', {}); res.status(code).json(body); };
+app.get('/api/board', h(async (req, res) => res.json(await listTasks())));
+app.post('/api/board', h(async (req, res) => tasksChanged(res, await addTask(req.body || {}, who(req)), 201)));
+app.post('/api/board/clear-done', h(async (req, res) => tasksChanged(res, { removed: await clearDone() })));
+app.post('/api/board/:id', h(async (req, res) => tasksChanged(res, await updateTask(Number(req.params.id), req.body || {}))));
+app.post('/api/board/:id/move', h(async (req, res) => tasksChanged(res, await moveTask(Number(req.params.id), req.body?.status, req.body?.index))));
+app.delete('/api/board/:id', h(async (req, res) => { await removeTask(Number(req.params.id)); tasksChanged(res, { ok: true }); }));
+// Approve a card: the AI starts working on it in a chat of its own (taskagent.js). Full access only at this MuktoOS itself.
+app.post('/api/board/:id/approve', h(async (req, res) => {
+  const b = req.body || {};
+  tasksChanged(res, await approveTask(id(req), { engine: b.engine, model: b.model, workspace: b.workspace, access: b.access }, who(req), { local: !!req.local }));
+}));
+// A card's pictures: files in the card's own folder on this MuktoOS, deleted with the card.
+app.post('/api/board/:id/images', h(async (req, res) => tasksChanged(res, await addTaskImages(id(req), req.body?.files), 201)));
+app.delete('/api/board/:id/images/:name', h(async (req, res) => tasksChanged(res, await removeTaskImage(id(req), req.params.name))));
+app.get('/api/board/:id/images/:name', h(async (req, res) => {
+  if (!taskImagePath(id(req), req.params.name)) return res.status(400).end();
+  await getTask(id(req));
+  // Sent relative to the card's folder: the settings folder starts with a dot, which sendFile refuses in a full path.
+  res.sendFile(req.params.name, { root: taskDir(id(req)), headers: { 'Cache-Control': 'private, max-age=86400', 'X-Content-Type-Options': 'nosniff' } },
+    (err) => { if (err && !res.headersSent) res.status(404).end(); });
+}));
+watchTasks(() => broadcast('tasks', {}));
+mcp.startMcp(() => broadcast('tasks', {})).catch((e) => console.error('[mcp]', e.message));
+
 app.get('/api/dashboard', h(async (req, res) => {
-  const { rows: chats } = await q(`SELECT a.id, a.site_id, a.kind, a.workspace, a.engine, a.status, a.updated_at, a.cost_usd, COALESCE(s.domain, 'This Mac') AS domain
+  const { rows: chats } = await q(`SELECT a.id, a.site_id, a.kind, a.workspace, a.engine, a.status, a.updated_at, a.cost_usd, COALESCE(s.domain, a.host->>'name', a.host->>'hostname', 'This Mac') AS domain
     FROM ai_sessions a LEFT JOIN sites s ON s.id = a.site_id ORDER BY a.updated_at DESC LIMIT 6`);
   const { rows: projects } = await q(`SELECT s.id, s.domain, s.type, s.hostname, s.last_status, x.at, x.what FROM sites s JOIN LATERAL (
       SELECT at, what FROM (
@@ -420,7 +549,12 @@ app.get('/api/dashboard', h(async (req, res) => {
         UNION ALL SELECT rs.finished_at, 'Run: ' || r.kind FROM run_sites rs JOIN runs r ON r.id = rs.run_id WHERE rs.site_id = s.id AND rs.finished_at IS NOT NULL
       ) u ORDER BY at DESC LIMIT 1) x ON true ORDER BY x.at DESC LIMIT 6`);
   const { rows: [spend] } = await q(`SELECT coalesce(sum(cost_usd),0)::float AS total, count(*)::int AS chats FROM ai_sessions WHERE updated_at > now() - interval '7 days'`);
-  res.json({ chats: chats.map((c) => ({ ...c, working: ai.isWorking(c.id) })), projects, spend,
+  const { rows: [counts] } = await q(`SELECT (SELECT count(*) FROM sites)::int AS projects, (SELECT count(*) FROM servers)::int AS servers,
+    (SELECT count(*) FROM ai_sessions WHERE status IN ('awaiting_approval','awaiting_confirmation'))::int AS waiting`);
+  // Cards of the task board that wait for the user: not approved yet, or the AI stopped and needs an answer.
+  const { rows: [tasks] } = await q(`SELECT count(*) FILTER (WHERE agent = '' AND site_id IS NOT NULL)::int AS approve,
+    count(*) FILTER (WHERE agent IN ('waiting','replied','failed'))::int AS answer FROM tasks WHERE status <> 'done'`);
+  res.json({ chats: chats.map((c) => ({ ...c, working: ai.isWorking(c.id) })), projects, spend, counts, tasks,
     limits: { claude: claudeLimits(), agy: await agyLimits().catch(() => null), codex: codexLimits() } });
 }));
 app.post('/api/dashboard/refresh-limits', localOnly, h(async (req, res) => {
@@ -428,6 +562,10 @@ app.post('/api/dashboard/refresh-limits', localOnly, h(async (req, res) => {
   res.json({ claude, agy, codex: codexLimits(true) });
 }));
 app.get('/api/ai-models', h(async (req, res) => res.json(await ai.modelChoices())));
+// Changes whenever the screens (public/) change, so a page left open, a phone above all, can tell it is out of date.
+app.get('/api/build', (req, res) => res.json({
+  build: String(Math.max(...['app.js', 'styles.css', 'index.html'].map((f) => { try { return fs.statSync(path.join(ROOT, 'public', f)).mtimeMs; } catch { return 0; } }))),
+}));
 app.post('/api/ai/:id/approve', h(async (req, res) => {
   const phases = (req.body?.phases || []).map(Number).filter(Number.isInteger);
   await ai.approvePhases(id(req), phases, who(req));
@@ -463,6 +601,17 @@ app.post('/api/ai/:id/restore', h(async (req, res) => {
 }));
 
 // ---- phone access ----------------------------------------------------------
+// The MCP server for the user's own AI agent (mcp.js). Its switch, port, token and what an approval through it
+// allows are changed only at this MuktoOS itself; the token is given out once, when it is made.
+const mcpInfo = async () => ({ ...mcp.mcpState(), dnsName: (await remote.tailscaleStatus()).dnsName || '' });
+app.get('/api/mcp', h(async (req, res) => res.json(await mcpInfo())));
+app.post('/api/mcp', localOnly, h(async (req, res) => {
+  const b = req.body || {};
+  await mcp.setMcp({ enabled: b.enabled, port: b.port, access: b.access });
+  res.json(await mcpInfo());
+}));
+app.post('/api/mcp/token', localOnly, h(async (req, res) => { const token = mcp.newToken(); res.json({ token, ...(await mcpInfo()) }); }));
+
 app.get('/api/remote', h(async (req, res) => {
   res.json({ enabled: loadConfig().remote.enabled, tailscale: await remote.tailscaleStatus(),
     devices: remote.listDevices(onlineDeviceIds()), pending: req.local ? remote.pendingRequests() : [] });
@@ -477,12 +626,12 @@ function keepAwake() {
   } else if (!want && caffeinate) caffeinate.kill();
 }
 
-app.post('/api/remote/enable', localOnly, h(async (req, res) => {
+app.post('/api/remote/enable', macOnly, h(async (req, res) => {
   const r = await remote.enableRemote(PORT);
   keepAwake();
   res.json(r);
 }));
-app.post('/api/remote/disable', localOnly, h(async (req, res) => {
+app.post('/api/remote/disable', macOnly, h(async (req, res) => {
   await remote.disableRemote();
   keepAwake();
   res.json({ ok: true });
@@ -497,11 +646,11 @@ app.get('/api/pair/status', (req, res) => {
   if (r.cookie) res.set('set-cookie', remote.deviceCookie(r.cookie));
   res.json({ status: r.status });
 });
-app.post('/api/pair/:rid/decide', localOnly, h(async (req, res) => {
+app.post('/api/pair/:rid/decide', macOnly, h(async (req, res) => {
   remote.decidePair(String(req.params.rid), !!req.body?.approve);
   res.json({ ok: true });
 }));
-app.delete('/api/devices/:did', localOnly, h(async (req, res) => {
+app.delete('/api/devices/:did', macOnly, h(async (req, res) => {
   res.json({ ok: remote.revokeDevice(String(req.params.did)) });
 }));
 app.get('/api/push/key', (req, res) => res.json({ key: vapidPublicKey() }));
@@ -590,12 +739,27 @@ app.use((err, req, res, _next) => {
 const server = app.listen(PORT, '127.0.0.1', () => {
   const url = `http://localhost:${PORT}`;
   console.log(`MuktoOS running at ${url} (${MACHINE})`);
-  if (loadConfig().databaseUrl) ready().then(() => scheduleAgentDirSync()).catch((e) => console.error('[db]', e.message));
+  if (loadConfig().databaseUrl) ready().then(() => { scheduleAgentDirSync(); return reconcileTasks(); }).catch((e) => console.error('[db]', e.message));
   const sweep = () => { if (loadConfig().databaseUrl) cleanOldBackups().then((r) => { if (r.removed || r.failed.length) console.log(`[backups] removed ${r.removed}${r.failed.length ? `, failed: ${r.failed.join('; ')}` : ''}`); }).catch(() => {}); };
   setTimeout(sweep, 5 * 60_000).unref();
   setInterval(sweep, 24 * 3600_000).unref();
   keepAwake();
-  if (process.env.NO_OPEN !== '1' && !APP_MODE) {
+  if (!HOSTED) { // agent folders: the same as on the other MuktoOS, every few minutes; say it only when something happened
+    let said = '';
+    const sync = () => {
+      if (!loadConfig().agentSync) return;
+      syncAgentFolders().then((r) => {
+        const now = r.error ? `failed: ${r.error}` : r.changed ? `${r.changed} file${r.changed === 1 ? '' : 's'} brought in line` : '';
+        if (now && (now !== said || !r.error)) console.log(`[agent folders] ${now}`);
+        said = now;
+      });
+    };
+    setTimeout(sync, 20_000).unref();
+    setInterval(sync, 3 * 60_000).unref();
+  }
+  if (HOSTED) {
+    if (login.setupCode()) console.log(`No login yet. The code for making one is in the file setup-code in ${publicConfig().configDir}`);
+  } else if (process.env.NO_OPEN !== '1' && !APP_MODE) {
     const opener = process.platform === 'darwin' ? 'open' : process.platform === 'win32' ? 'start ""' : 'xdg-open';
     execCb(`${opener} ${url}`, () => {});
   }
@@ -612,6 +776,7 @@ async function shutdown(reason) {
   shuttingDown = true;
   console.log(`Shutting down: ${reason}`);
   ai.stopAllSessions();
+  mcp.stopMcp().catch(() => {});
   for (const c of clients) c.res.end();
   server.close();
   await stopAll(45_000).catch(() => {});

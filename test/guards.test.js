@@ -299,7 +299,7 @@ test('"This Mac" chats: look only until a plan is approved; private places stay 
   assert.equal(cLook.filesystem[path.join(home, '.ssh')], 'none'); assert.equal(cLook.filesystem[path.join(home, 'Library')], 'none');
   assert.equal(cLook.filesystem[':project_roots']['**/.env'], 'none');
   assert.equal(cLook.filesystem['/cfg/sessions/9/uploads'], 'read');
-  assert.deepEqual(cLook.tools, ['propose_plan', 'report_phase', 'final_report', 'open_on_mac']);
+  assert.deepEqual(cLook.tools, ['propose_plan', 'report_phase', 'final_report', 'open_on_mac', 'screenshot']);
   const cAct = codexPolicy(chat('full'), { local_path: home });
   assert.equal(cAct.filesystem[':project_roots']['.'], 'write'); assert.equal(cAct.network, true);
   assert.equal(cAct.filesystem[path.join(home, '.ssh')], 'none');
@@ -358,4 +358,121 @@ test('Codex limits are read from the last rate-limit note in its session log', a
   assert.equal(codexLimitsIn(f), null);
   assert.equal(codexLimitsIn(path.join(dir, 'missing.jsonl')), null);
   fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('screenshot: a chat may only photograph its own site, its own dev server, or (This Mac, allowed to act) a web page', async () => {
+  const { shotUrl } = await import('../src/ai/screenshot.js');
+  const live = { domain: 'shop.example.com', hostname: 'ssh.example.com' }, macOnly = { domain: 'myapp', hostname: null };
+  const server = { workspace: 'server', access: 'ask', approved_phases: [] }, mac = { workspace: 'mac', access: 'ask', approved_phases: [] };
+  assert.equal(shotUrl(server, live, {}), 'https://shop.example.com/');
+  assert.equal(shotUrl({ ...server, access: 'read' }, live, { path: '/shop/?p=2' }), 'https://shop.example.com/shop/?p=2'); // looking is fine in Read only
+  assert.equal(shotUrl(mac, macOnly, { path: '/about', local_port: 3000 }), 'http://localhost:3000/about');
+  assert.equal(shotUrl(mac, live, { path: '/' }), 'https://shop.example.com/');
+  assert.throws(() => shotUrl(mac, macOnly, { path: '/' }), /Give local_port/);
+  assert.throws(() => shotUrl(server, live, { local_port: 3000 }), /only for chats on the Mac copy/);
+  assert.throws(() => shotUrl(mac, macOnly, { local_port: Number(process.env.PORT || 4517) }), /MuktoOS itself/);
+  for (const p of ['//evil.example/x', 'https://evil.example/', '/a b', '/\\evil.example', 'shop']) assert.throws(() => shotUrl(server, live, { path: p }), /path must/, p);
+  assert.throws(() => shotUrl(server, live, { url: 'https://evil.example/' }), /only for "This Mac" chats/);
+
+  const pc = (access, approved = []) => ({ workspace: 'computer', access, approved_phases: approved });
+  assert.throws(() => shotUrl(pc('ask'), {}, { url: 'https://example.com/' }), /Not approved yet/); // no page loads while it may only look
+  assert.throws(() => shotUrl(pc('read'), {}, { url: 'https://example.com/' }), /read-only/);
+  assert.equal(shotUrl(pc('ask', [1]), {}, { url: 'https://example.com/a' }), 'https://example.com/a');
+  assert.equal(shotUrl(pc('full'), {}, { url: 'http://localhost:3000/' }), 'http://localhost:3000/');
+  for (const u of ['file:///etc/hosts', 'javascript:alert(1)', 'example.com', '']) assert.throws(() => shotUrl(pc('full'), {}, { url: u }), /web address|http and https/, u);
+  assert.throws(() => shotUrl(pc('full'), {}, { url: `http://127.0.0.1:${process.env.PORT || 4517}/` }), /MuktoOS itself/);
+});
+
+test('screenshot: the Mac screen only in a "This Mac" chat that may act; copies land in the screenshots folder', async () => {
+  const { shotTarget, keepCopy } = await import('../src/ai/screenshot.js');
+  const live = { domain: 'shop.example.com', hostname: 'ssh.example.com' };
+  const pc = (access, approved = []) => ({ workspace: 'computer', access, approved_phases: approved });
+  assert.deepEqual(shotTarget(pc('full'), {}, { screen: true }), { screen: true });
+  assert.deepEqual(shotTarget(pc('ask', [1]), {}, { screen: true }), { screen: true });
+  assert.throws(() => shotTarget(pc('ask'), {}, { screen: true }), /Not approved yet/);
+  assert.throws(() => shotTarget(pc('read', [1]), {}, { screen: true }), /read-only/);
+  for (const workspace of ['server', 'mac']) assert.throws(() => shotTarget({ workspace, access: 'full', approved_phases: [1] }, live, { screen: true }), /only for "This Mac" chats/);
+  assert.deepEqual(shotTarget({ workspace: 'server', access: 'ask', approved_phases: [] }, live, { path: '/x' }), { url: 'https://shop.example.com/x' });
+
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mk-shots-'));
+  const src = path.join(root, 'in.png');
+  fs.writeFileSync(src, 'png');
+  const a = keepCopy(src, 'shop.example.com', 'desktop', root), b = keepCopy(src, 'shop.example.com', 'desktop', root);
+  assert.equal(path.dirname(a), path.join(root, 'shop.example.com'));
+  assert.match(path.basename(a), /^\d{4}-\d\d-\d\d \d\d\.\d\d\.\d\d desktop\.png$/);
+  assert.notEqual(a, b); assert.ok(fs.existsSync(a) && fs.existsSync(b)); // a second one in the same second does not overwrite
+  // a hostile project name cannot leave the screenshots folder
+  for (const name of ['../../etc', '..', '/abs/path', '', null]) {
+    const to = keepCopy(src, name, 'phone', root);
+    assert.ok(to && path.dirname(path.dirname(to)) === root, String(name));
+  }
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test('read-only guard sees through wrappers (sudo -n, env X=1, xargs -I {}) and paths', () => {
+  for (const c of ['sudo -n rm -rf /tmp/x', 'env A=1 rm x', 'ls | xargs -I {} rm {}', 'nice -n 10 rm x', 'timeout -s KILL 5 rm x', 'sudo -u www-data bash',
+    'command rm x', '/bin/rm x', 'A=1 B=2 mv a b', 'ls 2>&1; rm x', 'su - root', 'sudo -n reboot']) assert.notEqual(readOnlyViolation(c), null, c);
+  for (const c of ['sudo -n true', 'sudo nginx -t 2>&1', 'timeout 5 curl -sI https://example.com', 'cat a 2>/dev/null | grep b', 'env | sort']) assert.equal(readOnlyViolation(c), null, c);
+});
+
+test('read-only guard: server admin tools pass only in their looking form', () => {
+  for (const c of ['systemctl status nginx --no-pager -n 50', 'sudo -n systemctl is-active mysql', 'systemctl list-units --state=failed', 'service nginx status', 'crontab -l',
+    'journalctl -u nginx -n 100 --no-pager', 'docker ps -a', 'sudo -n docker logs --tail 100 web', 'docker compose -f /srv/app/docker-compose.yml ps', 'docker inspect web',
+    'docker stats --no-stream', 'docker system df', 'docker-compose ps', 'nginx -t', 'ufw status verbose', 'sudo iptables -L -n -v', 'apt list --upgradable', 'dpkg -l',
+    'pm2 list', 'certbot certificates', 'sysctl vm.swappiness', 'ip -br addr', 'mount', 'swapon --show', 'df -h', 'free -m', 'ss -tlnp', 'kubectl get pods -A',
+    'fail2ban-client status sshd', 'supervisorctl status']) assert.equal(readOnlyViolation(c), null, c);
+  for (const c of ['sudo -n systemctl restart nginx', 'systemctl reload nginx', 'service nginx restart', 'crontab -r', 'crontab -e', 'journalctl --vacuum-size=100M',
+    'docker rm -f web', 'docker exec web sh', 'docker compose -f a.yml up -d', 'docker compose down', 'docker system prune -af', 'docker-compose restart', '/usr/bin/docker stop web',
+    'docker compose config -o out.yml', 'nginx -s reload', 'ufw allow 22', 'iptables -F', 'iptables -A INPUT -j DROP', 'apt install htop', 'sudo apt upgrade -y', 'dpkg -i x.deb',
+    'pm2 restart all', 'certbot renew', 'sysctl -w vm.swappiness=10', 'ip link set eth0 down', 'mount /dev/sdb1 /mnt', 'kubectl delete pod x', 'passwd root',
+    'fail2ban-client set sshd unbanip 1.2.3.4', 'supervisorctl restart all']) assert.notEqual(readOnlyViolation(c), null, c);
+});
+
+test('secrets on a server are off limits in every command: .env files, private keys, password hashes', async () => {
+  const { secretViolation } = await import('../src/ai/tools.js');
+  for (const c of ['cat .env', 'cat /srv/app/.env', 'grep KEY ./.env.production', "head -3 '.env'", 'sudo -n cat /etc/shadow', 'cat ~/.ssh/id_ed25519', 'cat /root/.ssh/id_rsa',
+    'cat /etc/letsencrypt/live/x/privkey.pem', 'ls /etc/ssl/private']) assert.notEqual(secretViolation(c), null, c);
+  for (const c of ['grep -rn "process.env" /srv/app/src | head', 'cat ~/.ssh/id_ed25519.pub', 'cat ~/.ssh/authorized_keys', 'printenv PATH', 'cat /etc/nginx/nginx.conf',
+    'ls /etc/letsencrypt/live']) assert.equal(secretViolation(c), null, c);
+});
+
+test('Server chats: only the server tools, write tools gone in Read only, and the stand-in project is the server at /', async () => {
+  const { HOST_TOOLS, chatTools, hostSite, hostPrompt, hostAccessRules } = await import('../src/ai/host.js');
+  const { toolArgs } = await import('../src/ai/engines/claude.js');
+  const { codexPolicy } = await import('../src/ai/engines/codex.js');
+  const { agySettings } = await import('../src/ai/engines/agy-settings.js');
+  const { TOOL_NAMES, mcpToolName } = await import('../src/ai/tool-defs.js');
+  const session = { workspace: 'host', approved_phases: [], access: 'ask', engine: 'claude', host: { hostname: '203.0.113.5', username: 'deploy', port: 22, name: 'Test VPS' } };
+  const site = hostSite(session);
+  assert.deepEqual([site.domain, site.hostname, site.username, site.port, site.wp_path, site.id], ['Test VPS', '203.0.113.5', 'deploy', 22, '/', null]);
+  assert.equal(hostSite({ host: { hostname: 'h', username: 'u', port: 22, name: null } }).domain, 'h');
+  assert.deepEqual(chatTools(session), HOST_TOOLS);
+  assert.deepEqual(chatTools({ workspace: 'server' }), TOOL_NAMES);
+  for (const n of ['site_info', 'http_get', 'pagespeed', 'backup_database', 'clear_caches', 'screenshot', 'suggest_command', 'open_on_mac']) assert.ok(!HOST_TOOLS.includes(n), n);
+
+  // Claude: only the server tools are allowed, the project tools are denied, and no tool of its own that touches the Mac.
+  const args = toolArgs(session, site);
+  const allowed = args.slice(args.indexOf('--allowedTools') + 1, args.indexOf('--disallowedTools')), denied = args.slice(args.indexOf('--disallowedTools') + 1);
+  for (const n of HOST_TOOLS) assert.ok(allowed.includes(mcpToolName(n)), n);
+  for (const n of ['site_info', 'pagespeed', 'screenshot', 'clear_caches']) { assert.ok(!allowed.includes(mcpToolName(n)), n); assert.ok(denied.includes(mcpToolName(n)), n); }
+  for (const n of ['Bash', 'Edit', 'Write', 'Read']) assert.ok(denied.includes(n), n);
+  const ro = toolArgs({ ...session, access: 'read' }, site);
+  const roAllowed = ro.slice(ro.indexOf('--allowedTools') + 1, ro.indexOf('--disallowedTools'));
+  assert.ok(roAllowed.includes(mcpToolName('ssh_read')));
+  for (const n of ['ssh_write', 'edit_file', 'write_file', 'backup_files']) assert.ok(!roAllowed.includes(mcpToolName(n)), n);
+
+  // Codex: no shell, no network, only the server tools. Gemini: the same list, the rest denied.
+  const cx = codexPolicy(session, site);
+  assert.deepEqual(cx.tools, HOST_TOOLS);
+  assert.equal(cx.shell, false);
+  assert.equal(cx.network, false);
+  const agy = agySettings(session, site).permissions;
+  assert.ok(agy.allow.includes('mcp(muktoos/ssh_read)') && agy.deny.includes('mcp(muktoos/pagespeed)') && agy.deny.includes('command(*)'));
+  assert.ok(agySettings({ ...session, access: 'read' }, site).permissions.deny.includes('mcp(muktoos/ssh_write)'));
+
+  const prompt = hostPrompt(session, site);
+  assert.match(prompt, /propose_plan/);
+  assert.match(prompt, /deploy@203\.0\.113\.5/);
+  assert.match(hostAccessRules({ ...session, access: 'read' }), /READ ONLY/);
+  assert.match(hostAccessRules({ ...session, access: 'full' }), /FULL/);
 });

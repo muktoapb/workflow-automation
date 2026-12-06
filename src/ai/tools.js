@@ -14,6 +14,8 @@ import { appendWorklog } from '../agentdir.js';
 import { TOOL_DEFS } from './tool-defs.js';
 import { notify, refreshSession } from './events.js';
 import { siteOf, COMPUTER_TOOLS, canAct, openArgs } from './computer.js';
+import { HOST_TOOLS } from './host.js';
+import { shotTarget, takeScreenshot, captureScreen, keepCopy } from './screenshot.js';
 
 const fail = (msg) => { throw Object.assign(new Error(msg), { toolError: true }); };
 const cut = (s, n = 30_000) => (s.length > n ? `${s.slice(0, n)}\n…[truncated ${s.length - n} chars]` : s);
@@ -23,9 +25,18 @@ const cut = (s, n = 30_000) => (s.length > n ? `${s.slice(0, n)}\n…[truncated 
 const AT = String.raw`(?:^|[;&|(]\s*|\b(?:xargs|sudo|nohup|env|time|nice|timeout\s+\d+)\s+)`;
 const cmd = (names) => new RegExp(`${AT}(?:${names})(?=\\s|$)`);
 
+// Commands that change something whatever their arguments.
+const CHANGES = 'rm|rmdir|mv|cp|chmod|chown|chgrp|ln|truncate|dd|mkdir|touch|tee|unzip|tar|gzip|gunzip|zip|patch|kill|pkill|killall|install|rsync|scp|sftp|ftp|wget|git|composer|npm|pip|apt-get|yum|dnf|reboot|shutdown'
+  + '|halt|poweroff|init|telinit|useradd|userdel|usermod|adduser|deluser|groupadd|groupdel|groupmod|passwd|chpasswd|visudo|umount|swapoff|mkfs[.\\w]*|mkswap|fdisk|parted|wipefs|chattr|setfacl'
+  + '|update-rc\\.d|a2ensite|a2dissite|a2enmod|a2dismod|a2enconf|a2disconf|modprobe|rmmod|insmod|logrotate|iptables-restore|ip6tables-restore|make|yarn|pnpm|npx|gem|cargo|rpm|pacman|apk|brew'
+  + '|ssh|ssh-keygen|ssh-copy-id|nc|ncat|netcat|socat|telnet|screen|tmux'
+  // these run another command in a way that is not followed here, so they count as changing
+  + '|su|doas|pkexec|runuser|busybox|watch|parallel|script|setsid|stdbuf|ionice|chrt|taskset|flock|unshare|nsenter|chroot';
+const RUNS_CODE = 'sh|bash|zsh|dash|ksh|python[0-9.]*|perl|ruby|node|lua|eval|exec|source|\\.'; // shells, interpreters
+
 const MUTATING = [
-  cmd('rm|rmdir|mv|cp|chmod|chown|chgrp|ln|truncate|dd|mkdir|touch|tee|unzip|tar|gzip|gunzip|zip|patch|crontab|kill|pkill|killall|install|rsync|scp|sftp|ftp|wget|git|composer|npm|pip|apt|apt-get|yum|dnf|systemctl|service|reboot|shutdown'),
-  cmd('sh|bash|zsh|dash|ksh|python[0-9.]*|perl|ruby|node|lua|eval|exec|source|\\.'), // shells, interpreters
+  cmd(CHANGES),
+  cmd(RUNS_CODE),
   new RegExp(`${AT}php(?!\\s+(?:-v|-i|-m|--version|--ini)(?:\\s|$))(?=\\s|$)`),          // php other than info flags
   /\bsed\b[^|;&]*\s-[a-zA-Z]*i/,                                  // sed -i
   /(^|[^0-9&>=<-])>{1,2}(?!\s*(\/dev\/null|&[12]))/,              // > redirect
@@ -33,6 +44,70 @@ const MUTATING = [
   /\bfind\b[^|;&]*\s-(delete|exec|execdir|ok|fprint)/,
   /\bawk\b[^|;&]*\bsystem\s*\(/,
 ];
+const CHANGES_RE = new RegExp(`^(?:${CHANGES}|${RUNS_CODE})$`);
+
+// Admin tools that also have a looking form: they pass only in that form (args = the words after the tool's name).
+const first = (args) => args.find((x) => !x.startsWith('-')) || '';
+const firstIs = (re) => (args) => re.test(first(args));
+const ctl = firstIs(/^(status|show|show-[a-z-]+|list-[a-z-]+|timesync-status)?$/);
+const webTest = (args) => args.length > 0 && args.every((x) => /^-[tTvVSMlh?]$/.test(x)); // nginx -t, apachectl -S
+const firewall = (args) => args.some((x) => /^(-[a-zA-Z]*[LS][a-zA-Z]*|--list|--list-rules)$/.test(x))
+  && !args.some((x) => /^(-[ADIFPXNRZE]|--(append|delete|insert|flush|policy|delete-chain|new-chain|replace|zero|rename-chain))$/.test(x));
+// docker: skip its options (and the values some of them take), go through groups like "compose", then judge the subcommand.
+const DOCKER_VALUE_FLAGS = /^(-f|--file|-p|--project-name|--project-directory|--env-file|--profile|-H|--host|-c|--context|--config|-l|--log-level)$/;
+const DOCKER_GROUPS = /^(compose|container|image|network|volume|system|context|service|stack|node|buildx|builder|plugin|secret|config|swarm|manifest|trust)$/;
+function docker(args) {
+  let sub = '';
+  for (let i = 0; i < args.length; i++) {
+    if (args[i].startsWith('-')) { if (DOCKER_VALUE_FLAGS.test(args[i])) i++; continue; }
+    if (DOCKER_GROUPS.test(args[i]) && sub !== 'compose') { sub = args[i]; continue; }
+    return /^(ps|images|logs|inspect|top|stats|version|info|port|diff|history|events|search|ls|list|df)$/.test(args[i]) || (sub === 'compose' && args[i] === 'config' && !args.includes('-o') && !args.includes('--output'));
+  }
+  return sub === ''; // bare "docker" prints help; a group alone ("docker compose") too, but allow only the first
+}
+const LOOK_ONLY = {
+  systemctl: firstIs(/^(status|show|cat|list-[a-z-]+|is-active|is-enabled|is-failed|is-system-running|get-default|show-environment)?$/),
+  service: (args) => args.includes('--status-all') || args[1] === 'status',
+  crontab: (args) => args.includes('-l') && !args.some((x) => /^-[a-z]*[eri]/.test(x)),
+  journalctl: (args) => !args.some((x) => /^--(vacuum|rotate|flush|sync|relinquish|smart-relinquish|setup-keys|update-catalog)/.test(x)),
+  docker, podman: docker, 'docker-compose': (args) => docker(['compose', ...args]),
+  kubectl: firstIs(/^(get|describe|logs|top|version|cluster-info|explain|api-resources|api-versions)$/),
+  ufw: firstIs(/^(status|show|version)$/),
+  iptables: firewall, ip6tables: firewall,
+  nft: firstIs(/^list$/),
+  'fail2ban-client': firstIs(/^(status|ping|version|get)$/),
+  pm2: firstIs(/^(list|ls|l|status|jlist|prettylist|logs|show|describe|info|env|id|pid|report)$/),
+  supervisorctl: firstIs(/^(status|avail|version|pid|tail|maintail)$/),
+  nginx: webTest, apachectl: webTest, apache2ctl: webTest, httpd: webTest,
+  sysctl: (args) => !args.some((x) => /^(-w|--write|-p|--load|--system)/.test(x) || x.includes('=')),
+  certbot: (args) => /^(certificates|plugins|show_account|--version)$/.test(args[0] || ''),
+  snap: firstIs(/^(list|info|find|version|services|connections|changes|logs)$/),
+  apt: firstIs(/^(list|show|search|policy|depends|rdepends)$/),
+  dpkg: (args) => !args.some((x) => /^(--(install|remove|purge|configure|unpack|set-selections|clear-selections|add-architecture|remove-architecture|update-avail|merge-avail|clear-avail|forget-old-unavail|triggers-only)|-[a-zA-Z]*[irP][a-zA-Z]*)$/.test(x)),
+  timedatectl: ctl, hostnamectl: ctl, loginctl: ctl, localectl: ctl,
+  mount: (args) => args.every((x) => /^(-l|-V|--version|--show-labels)$/.test(x)),
+  swapon: (args) => args.length > 0 && args.every((x) => /^(-s|--show|--summary|--noheadings|--raw|--bytes)$/.test(x)),
+  ip: (args) => !args.some((x) => /^(add|del|delete|set|flush|replace|change|append|prepend|exec|restore|save)$/.test(x)),
+};
+
+// Each simple command of a line as [name, args], seen through its wrappers: `sudo -n`, `env X=1`, `xargs -I {}`, `timeout 5`…
+function* simpleCommands(bare) {
+  // Harmless redirections go first (2>&1, >/dev/null): their & would otherwise split the command in two.
+  for (const seg of bare.replace(/\d*>{1,2}\s*(&\d|\/dev\/null)|\d*<\s*\/dev\/null/g, ' ').split(/[;&|()\n]+/)) {
+    const w = seg.trim().split(/\s+/).filter(Boolean);
+    let i = 0;
+    for (let again = true; again && i < w.length;) {
+      again = true;
+      if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(w[i])) i++;                                                                     // VAR=value prefix
+      else if (w[i] === 'sudo') { i++; while (/^-/.test(w[i] || '')) i += /^-[ugUhpCDRT]$/.test(w[i]) ? 2 : 1; }
+      else if (w[i] === 'xargs') { i++; while (/^-/.test(w[i] || '')) i += /^-[InPdLsEa]$/.test(w[i]) ? 2 : 1; }
+      else if (w[i] === 'nice' || w[i] === 'time' || w[i] === 'nohup' || w[i] === 'env' || w[i] === 'command') { i++; while (/^-/.test(w[i] || '')) i += /^-[nu]$/.test(w[i]) ? 2 : 1; }
+      else if (w[i] === 'timeout') { i++; while (/^-/.test(w[i] || '')) i += /^-[sk]$/.test(w[i]) ? 2 : 1; i++; }       // options, then the duration
+      else again = false;
+    }
+    if (w[i]) yield [w[i].replace(/^.*\//, ''), w.slice(i + 1)];
+  }
+}
 
 const WP_WRITE_VERBS = new Set(('add update delete set create install activate deactivate toggle uninstall import reset drop ' +
   'flush regenerate run patch generate clean optimize repair replace search-replace eval eval-file shell enable disable ' +
@@ -42,6 +117,17 @@ const WP_WRITE_VERBS = new Set(('add update delete set create install activate d
 const SQL_WRITE = /\b(insert|update|delete|replace|alter|drop|create|truncate|grant|revoke|rename|load\s+data|into\s+outfile)\b/i;
 
 const stripQuoted = (cmd) => cmd.replace(/'[^']*'/g, "''").replace(/"(?:[^"\\]|\\.)*"/g, '""');
+
+// Secrets stay unread whatever the access: .env files, private keys, password hashes.
+const SECRETS = [
+  [/(?:^|[\s/'"=(<])\.env(?:\.[\w.-]+)?(?=$|[\s'";|&)<>])/, '.env files'],
+  [/\/etc\/g?shadow\b|\/etc\/ssl\/private\b/, 'password hashes and private keys'],
+  [/\bid_(rsa|dsa|ecdsa|ed25519)\b(?!\.pub)|\bprivkey\d*\.pem\b/, 'private keys'],
+];
+export function secretViolation(command) {
+  const hit = SECRETS.find(([re]) => re.test(command));
+  return hit ? `${hit[1]} are off limits` : null;
+}
 
 export function readOnlyViolation(command) {
   // $( … ) and backticks run a command inside the command: each inner one must itself be read-only.
@@ -58,6 +144,11 @@ export function readOnlyViolation(command) {
   for (const re of MUTATING) {
     const m = bare.match(re);
     if (m) return `"${m[0].trim().slice(0, 40)}" can change the site`;
+  }
+  for (const [name, args] of simpleCommands(bare)) {
+    if (CHANGES_RE.test(name)) return `"${name}" can change the site`;
+    if (name === 'php' && !/^(-v|-i|-m|--version|--ini)$/.test(args[0] || '')) return '"php" can run code';
+    if (LOOK_ONLY[name] && !LOOK_ONLY[name](args)) return `"${[name, ...args].join(' ').slice(0, 40)}" can change the server (only the looking forms of ${name} pass)`;
   }
   // Every `wp …` segment: positional args must not be write verbs.
   for (const seg of bare.split(/[;&|]+/)) {
@@ -83,7 +174,8 @@ async function loadContext(sessionId) {
 function sitePath(site, rel) {
   const root = path.posix.normalize(site.wp_path);
   const abs = path.posix.normalize(rel.startsWith('/') ? rel : path.posix.join(root, rel));
-  if (abs !== root && !abs.startsWith(`${root}/`)) fail(`Path must stay inside the project folder on the server (${root})`);
+  if (root !== '/' && abs !== root && !abs.startsWith(`${root}/`)) fail(`Path must stay inside the project folder on the server (${root})`); // a server chat's folder is /
+  if (secretViolation(abs)) fail(`Not allowed: ${secretViolation(abs)}.`);
   return abs;
 }
 
@@ -244,6 +336,7 @@ const IMPL = {
       ? 'You have full access: run this with ssh_write (pass a backup_id), or split it into plain read commands.'
       : session.access === 'read' ? 'This chat is read-only: use plain read commands, one at a time, without $( ) or backticks.'
       : 'Use plain read commands (no $( ) or backticks); changes need an approved phase and ssh_write.'}`);
+    if (secretViolation(command)) fail(`Not run: ${secretViolation(command)}.`);
     return fmt(await run(site, `cd ${shq(site.wp_path)} && ${command}`));
   },
 
@@ -313,8 +406,13 @@ const IMPL = {
 
   async ssh_write({ session, site }, { command, phase, backup_id }) {
     checkWrite(session, site, phase, command);
-    const { rowCount } = await q('SELECT 1 FROM ai_backups WHERE id=$1 AND session_id=$2 AND restored_at IS NULL AND removed_at IS NULL', [backup_id, session.id]);
-    if (!rowCount) fail(`backup_id ${backup_id} is not a backup from this session. Take one first with backup_files or backup_database.`);
+    if (secretViolation(command)) fail(`Not run: ${secretViolation(command)}.`);
+    // A project is backed up before every change. A whole server has nothing general to back up (a restart, a package):
+    // there the plan names the copies to keep, and a backup_id is checked only when one is given.
+    if (backup_id || session.workspace !== 'host') {
+      const { rowCount } = await q('SELECT 1 FROM ai_backups WHERE id=$1 AND session_id=$2 AND restored_at IS NULL AND removed_at IS NULL', [backup_id || 0, session.id]);
+      if (!rowCount) fail(`backup_id ${backup_id ?? '(none)'} is not a backup from this session. Take one first with backup_files or backup_database.`);
+    }
     return fmt(await run(site, `cd ${shq(site.wp_path)} && ${command}`, { timeoutMs: 600_000 }));
   },
 
@@ -358,6 +456,33 @@ const IMPL = {
     return 'Phase report saved.';
   },
 
+  async screenshot({ session, site }, input) {
+    const target = shotTarget(session, site, input);
+    const { uploadsDir } = await import('./manager.js'); // manager imports this file, so not at the top
+    const dir = uploadsDir(session.id), stamp = Date.now();
+    const seeIt = session.engine === 'claude' ? (f) => ` Open ${f} with Read if you want to check the result yourself.` : () => ' You have not seen this picture: do not describe what it shows.';
+    const show = async (file, kind, note, extra) => {
+      const saved = keepCopy(file, site.domain, kind);
+      await q(`INSERT INTO ai_messages (session_id, role, content, data) VALUES ($1,'event',$2,$3)`,
+        [session.id, note, { type: 'screenshot', file: path.basename(file), url: target.url || null, screen: !!target.screen, phone: input.phone, saved, ...extra }]);
+      return saved;
+    };
+    if (target.screen) {
+      const files = await captureScreen(path.join(dir, `${stamp}-shot-screen.jpg`));
+      const saved = [];
+      for (const [i, f] of files.entries()) saved.push(await show(f, files.length > 1 ? `screen ${i + 1}` : 'screen', input.note, files.length > 1 ? { display: i + 1, displays: files.length } : {}));
+      await refreshSession(session.id);
+      return `Shown to the user in the chat: ${files.length > 1 ? `one picture for each of the Mac's ${files.length} displays (display 1 is the main one)` : 'the Mac\'s screen'}, as it is now. ${
+        saved.every(Boolean) ? `Copies are saved for the user at: ${saved.join(' ; ')}.` : 'A copy could not be saved in the Pictures folder; the chat has it.'}${seeIt(files.join(' and '))}`;
+    }
+    const kind = input.phone ? 'phone' : 'desktop', file = path.join(dir, `${stamp}-shot-${kind}.png`);
+    await takeScreenshot(target.url, file, input);
+    const saved = await show(file, kind, input.note, {});
+    await refreshSession(session.id);
+    return `Shown to the user in the chat (${kind === 'phone' ? 'phone-size' : 'desktop'} view of ${target.url}, as a logged-out visitor sees it). ${
+      saved ? `A copy is saved for the user at ${saved}.` : 'A copy could not be saved in the Pictures folder; the chat has it.'}${seeIt(file)}`;
+  },
+
   async open_on_mac({ session }, { target, app }) {
     if (session.workspace !== 'computer') fail('open_on_mac is only for "This Mac" chats.');
     if (!canAct(session)) fail(session.access === 'read' ? 'This chat is read-only: nothing can be opened.' : 'Not approved yet. Call propose_plan and stop; you can open things once the user approves.');
@@ -385,6 +510,7 @@ export async function runTool(sessionId, name, rawInput) {
   const ctx = await loadContext(sessionId);
   // Mac sessions edit the local folder with Claude Code's own tools; the server stays read-only.
   if (ctx.session.workspace === 'computer' && !COMPUTER_TOOLS.includes(name)) fail(`${name} needs a project; this chat works on the Mac itself.`);
+  if (ctx.session.workspace === 'host' && !HOST_TOOLS.includes(name)) fail(`${name} needs a project; this chat works on a whole server.`);
   if (ctx.session.access === 'read' && SERVER_WRITE.has(name)) fail(`${name} is not available: this chat is read-only. The user can switch Access to "Ask first" or "Full access".`);
   if (ctx.session.workspace === 'mac' && SERVER_WRITE.has(name)) fail(`${name} is not available when working on the Mac copy. The server stays read-only; changes go live when the user deploys.`);
   return IMPL[name](ctx, parsed.data);

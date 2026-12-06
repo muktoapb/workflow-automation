@@ -52,14 +52,14 @@ export async function inspectZip(file) {
 
 const cache = new Map(); // file -> { key, info }
 
-// { plugins: Map<slug, zip>, themes: Map<slug, zip>, files: [...] } — newest zip per slug.
-export async function listLocalZips() {
-  const dir = ensureLocalZipDir();
+// The zips in a folder: { plugins: Map<slug, zip>, themes: Map<slug, zip>, files: [...] } — newest zip per slug.
+// `source` says where the folder's zips come from: 'local' (your folder) or 'web' (copies of your web address).
+export async function scanZips(dir, source) {
   const out = { plugins: new Map(), themes: new Map(), files: [] };
   const walk = (d, depth = 0) => fs.readdirSync(d, { withFileTypes: true }).flatMap((e) => {
     const p = path.join(d, e.name);
     if (e.isDirectory() && depth < 2) return walk(p, depth + 1);
-    return e.isFile() && e.name.toLowerCase().endsWith('.zip') ? [p] : [];
+    return e.isFile() && e.name.toLowerCase().endsWith('.zip') && !e.name.startsWith('.') ? [p] : [];
   });
   for (const file of walk(dir)) {
     const st = fs.statSync(file);
@@ -74,7 +74,7 @@ export async function listLocalZips() {
       out.files.push({ file: rel, error: entry.error || 'no Version header' });
       continue;
     }
-    const z = { ...entry.info, file, source: 'local', size: st.size };
+    const z = { ...entry.info, file, source, size: st.size };
     out.files.push({ file: rel, slug: z.slug, type: z.type, version: z.version, name: z.name });
     const map = z.type === 'theme' ? out.themes : out.plugins;
     const cur = map.get(z.slug);
@@ -82,3 +82,5 @@ export async function listLocalZips() {
   }
   return out;
 }
+
+export const listLocalZips = () => scanZips(ensureLocalZipDir(), 'local');

@@ -47,7 +47,7 @@ export function dockerWp(container, command) {
 }
 
 // Never rejects: resolves { code, stdout, stderr, ms, timedOut }.
-export function sshExec(site, command, { timeoutMs = 300_000, input } = {}) {
+export function sshExec(site, command, { timeoutMs = 300_000, input, maxOut = MAX_OUT } = {}) {
   // Mac-only projects have no server yet: answer like a failed connection, with a clear reason.
   if (!site.hostname || !site.username) {
     return Promise.resolve({ code: 255, stdout: '', stderr: 'This project has no server yet. Add one in Projects → Edit.', ms: 0, timedOut: false });
@@ -64,7 +64,8 @@ export function sshExec(site, command, { timeoutMs = 300_000, input } = {}) {
       child.kill('SIGTERM');
       setTimeout(() => child.kill('SIGKILL'), 5000).unref();
     }, timeoutMs);
-    child.stdout.on('data', (d) => { if (stdout.length < MAX_OUT) stdout += d; });
+    child.stdout.setEncoding('utf8'); child.stderr.setEncoding('utf8'); // a character split over two chunks stays whole
+    child.stdout.on('data', (d) => { if (stdout.length < maxOut) stdout += d; });
     child.stderr.on('data', (d) => { if (stderr.length < MAX_OUT) stderr += d; });
     const finish = (code) => {
       if (done) return;

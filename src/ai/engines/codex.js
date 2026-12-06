@@ -10,6 +10,7 @@ import { TOOL_NAMES, MCP_SERVER_NAME } from '../tool-defs.js';
 import os from 'node:os';
 import { SERVER_WRITE } from '../tools.js';
 import { COMPUTER_TOOLS, canAct, privatePaths } from '../computer.js';
+import { chatTools } from '../host.js';
 import { CONFIG_DIR } from '../../config.js';
 
 export const label = 'Codex';
@@ -30,7 +31,7 @@ export function codexPolicy(session, site, uploads = null, hasDocs = false) {
   const mac = session.workspace === 'mac';
   const read = session.access === 'read', full = session.access === 'full';
   const canEdit = mac && (full || (!read && session.approved_phases.length > 0));
-  const tools = TOOL_NAMES.filter((n) => !((mac || read) && SERVER_WRITE.has(n)));
+  const tools = chatTools(session).filter((n) => !((mac || read) && SERVER_WRITE.has(n)));
   const filesystem = { ':minimal': 'read', ':project_roots': { '.': canEdit ? 'write' : 'read', '**/.env': 'none', '**/.env.*': 'none' } };
   if (mac && uploads) filesystem[uploads] = 'read'; // files the user attached to the chat
   // Server chats run in the (otherwise empty) attachments folder, and get a shell only when there is a document to read:

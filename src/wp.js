@@ -4,6 +4,7 @@ import { sshExec, shq, sshHint } from './ssh.js';
 import fs from 'node:fs';
 import { listZips, signedUrl, compareVersions, redactUrls } from './spaces.js';
 import { listLocalZips } from './localzips.js';
+import { listWebZips, webZipsConfigured } from './webzips.js';
 import { q } from './db.js';
 
 const tail = (s, n = 4000) => (s.length > n ? `…${s.slice(-n)}` : s);
@@ -157,42 +158,50 @@ async function updateItem(ctx, site, type, p, summary) {
   ctx.log(ok ? 'success' : 'warn', `${type}s`, `${type} ${p.name} ${p.version} → ${p.update_version}${ok ? '' : ' failed'}`);
 }
 
-// Premium zips: your local folder plus the optional bucket; newest version wins, local on a tie.
+// Premium zips: your local folder, your web address and the bucket (the last two optional).
+// The newest version wins; on a tie the folder comes before the web address, and that before the bucket.
 export async function premiumZips(ctx) {
-  const local = await listLocalZips().catch((e) => { ctx.log('warn', 'premium', `Local premium folder: ${e.message}`); return { plugins: new Map(), themes: new Map() }; });
-  const bucket = await listZips().catch((e) => { ctx.log('warn', 'premium', `Bucket listing failed: ${e.message}`); return { plugins: new Map(), themes: new Map() }; });
+  const none = () => ({ plugins: new Map(), themes: new Map() });
+  const local = await listLocalZips().catch((e) => { ctx.log('warn', 'premium', `Local premium folder: ${e.message}`); return none(); });
+  const web = await listWebZips().catch((e) => ({ ...none(), status: { error: e.message } }));
+  if (web.status?.error) ctx.log('warn', 'premium', `Web address for zips: ${web.status.error}. Using the copies from the last good check.`);
+  for (const e of web.status?.errors || []) ctx.log('warn', 'premium', `Web address for zips: ${e.file}: ${e.why}`);
+  const bucket = await listZips().catch((e) => { ctx.log('warn', 'premium', `Bucket listing failed: ${e.message}`); return none(); });
   const merged = { plugins: new Map(local.plugins), themes: new Map(local.themes) };
-  for (const t of ['plugins', 'themes']) {
-    for (const [slug, z] of bucket[t]) {
-      const cur = merged[t].get(slug);
-      if (!cur || compareVersions(z.version, cur.version) > 0) merged[t].set(slug, { ...z, source: 'bucket' });
+  for (const [source, from] of [['web', web], ['bucket', bucket]]) {
+    for (const t of ['plugins', 'themes']) {
+      for (const [slug, z] of from[t]) {
+        const cur = merged[t].get(slug);
+        if (!cur || compareVersions(z.version, cur.version) > 0) merged[t].set(slug, { ...z, source });
+      }
     }
   }
   return merged;
 }
 
-// Premium: newest zip from your folder (uploaded over SSH) or the bucket, else the item's own licensed package.
+const FROM = { local: 'your folder', web: 'your web address', bucket: 'bucket' };
+
+// Premium: newest zip from your folder or your web address (uploaded over SSH) or the bucket, else the item's own licensed package.
 async function updatePremium(ctx, site, type, p, zips, summary) {
   const zip = zips.get(p.name);
   if (zip && compareVersions(zip.version, p.version) > 0) {
     const tmp = `/tmp/muktoos-${site.id}-${Date.now()}.zip`;
     const install = `${wpIn(site, `${type} install ${tmp} --force`)}; rc=$?; rm -f ${tmp}; exit $rc`;
     let res;
-    if (zip.source === 'local') {
+    if (zip.file) { // a file on this computer: your folder, or the copy of a zip at your web address
       res = await exec(ctx, site, 'premium', `cat > ${tmp} && ${install}`, { timeoutMs: 600_000, input: fs.readFileSync(zip.file) });
     } else {
       res = await exec(ctx, site, 'premium', `curl -fsSL ${shq(await signedUrl(zip.key))} -o ${tmp} && ${install}`, { timeoutMs: 600_000 });
     }
     const ok = res.code === 0;
-    const from = zip.source === 'local' ? 'your folder' : 'bucket';
     summary.premium.push({ type, name: p.name, from: p.version, to: zip.version, ok, via: zip.source });
-    ctx.log(ok ? 'success' : 'warn', 'premium', `${type} ${p.name} ${p.version} → ${zip.version} from ${from}${ok ? '' : ' failed'}`);
+    ctx.log(ok ? 'success' : 'warn', 'premium', `${type} ${p.name} ${p.version} → ${zip.version} from ${FROM[zip.source]}${ok ? '' : ' failed'}`);
     return;
   }
   if (zip) ctx.log('info', 'premium', `${type} ${p.name}: newest zip is ${zip.version}, not newer than ${p.version}; skipped`);
   if (p.update !== 'available') {
     summary.premium.push({ type, name: p.name, from: p.version, to: p.update_version, ok: false, via: 'none', reason: 'no package' });
-    ctx.log('warn', 'premium', `${type} ${p.name}: ${p.update_version} available but no licence on the site. Put the ${p.update_version} zip in your MuktoOS Premium/${type}s folder.`);
+    ctx.log('warn', 'premium', `${type} ${p.name}: ${p.update_version} available but no licence on the site. Put the ${p.update_version} zip in your MuktoOS Premium/${type}s folder${webZipsConfigured() ? ' or at your web address' : ''}.`);
     return;
   }
   const list = summary[`${type}s`];

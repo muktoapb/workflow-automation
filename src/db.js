@@ -126,17 +126,38 @@ CREATE TABLE IF NOT EXISTS servers (
   UNIQUE (hostname, username, port)
 );
 
+-- The task board: cards in three fixed columns, in the order the user arranged them.
+CREATE TABLE IF NOT EXISTS tasks (
+  id         SERIAL PRIMARY KEY,
+  title      TEXT NOT NULL,
+  notes      TEXT NOT NULL DEFAULT '',
+  status     TEXT NOT NULL DEFAULT 'todo', -- todo | doing | done
+  position   INT  NOT NULL DEFAULT 0,      -- order inside the column, 0 on top
+  site_id    INT REFERENCES sites(id) ON DELETE SET NULL,
+  created_by TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
 ALTER TABLE ai_sessions ADD COLUMN IF NOT EXISTS workspace TEXT NOT NULL DEFAULT 'server'; -- server | mac
 ALTER TABLE ai_sessions ADD COLUMN IF NOT EXISTS engine TEXT NOT NULL DEFAULT 'claude';     -- claude | agy
 ALTER TABLE sites ADD COLUMN IF NOT EXISTS docker TEXT; -- WordPress container name, or service:<name> / compose:<project>
 ALTER TABLE ai_sessions ADD COLUMN IF NOT EXISTS full_access BOOLEAN NOT NULL DEFAULT false; -- replaced by access
 ALTER TABLE ai_sessions ADD COLUMN IF NOT EXISTS access TEXT NOT NULL DEFAULT 'ask'; -- read | ask (plan + approve) | full
 UPDATE ai_sessions SET access='full' WHERE full_access AND access='ask';
+ALTER TABLE ai_sessions ADD COLUMN IF NOT EXISTS host JSONB; -- server chats: {hostname, username, port, name}, no project
 ALTER TABLE ai_sessions ALTER COLUMN site_id DROP NOT NULL; -- "This Mac" chats have no project
 ALTER TABLE ai_backups ADD COLUMN IF NOT EXISTS removed_at TIMESTAMPTZ; -- files deleted from the server (cleanup)
 ALTER TABLE ai_sessions ADD COLUMN IF NOT EXISTS model TEXT;  -- empty = the engine's default from Settings
 ALTER TABLE ai_sessions ADD COLUMN IF NOT EXISTS notice TEXT; -- told to the AI with the next message (access/model changes)
 -- claude_session_id holds the engine's own conversation id (Claude session / agy conversation).
+-- A card of the task board given to the AI (see taskagent.js). Its pictures are files in the settings folder.
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS session_id INT REFERENCES ai_sessions(id) ON DELETE SET NULL; -- the chat that works on it
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS agent TEXT NOT NULL DEFAULT '';  -- '' not given to the AI | working | waiting | replied | done | failed
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS result TEXT NOT NULL DEFAULT ''; -- what the AI said last: its final report once it is done
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS approved_by TEXT;
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS approved_at TIMESTAMPTZ;
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS finished_at TIMESTAMPTZ;
 `;
 
 export function getPool() {
@@ -153,7 +174,8 @@ export function getPool() {
 }
 
 function sslFor(url) {
-  const local = /@(localhost|127\.0\.0\.1|\[::1\])[:/]/.test(url) || !url.includes('@');
+  // Local: this machine by name or address, or a Unix socket (@%2Fvar%2Frun%2Fpostgresql), which never uses SSL.
+  const local = /@(localhost|127\.0\.0\.1|\[::1\])[:/]|@%2F/i.test(url) || !url.includes('@');
   if (local || /sslmode=disable/.test(url)) return undefined;
   return { rejectUnauthorized: false }; // managed hosts (Neon, Railway, Supabase) use their own CAs
 }

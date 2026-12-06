@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#f2f2f7">
+  <meta name="robots" content="noindex, nofollow">
+  <title>Sign in · MuktoOS</title>
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" href="/icons/icon-192.png">
+  <link rel="apple-touch-icon" href="/icons/apple-touch-icon.png">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600;700&family=Geist+Mono&family=Silkscreen&display=swap">
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <main class="signin">
+    <div class="logo silk" aria-hidden="true">M</div>
+    <h1 id="title">MuktoOS</h1>
+    <p class="sub muted" id="sub">&nbsp;</p>
+    <form class="card stack" id="form" hidden>
+      <div class="stack" id="fields"></div>
+      <p class="small err" id="err" role="alert"></p>
+      <button class="btn primary" id="go" type="submit"></button>
+    </form>
+  </main>
+  <script type="module">
+    const $ = (id) => document.getElementById(id);
+    const home = () => location.replace(`/${location.hash}`);
+    const field = (id, label, type, autocomplete) => `<label class="f"><span>${label}</span><input id="${id}" name="${id}" type="${type}" autocomplete="${autocomplete}" autocapitalize="none" spellcheck="false" required></label>`;
+
+    async function post(path, body) {
+      const res = await fetch(path, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || `Something went wrong (${res.status})`);
+    }
+
+    const res = await fetch('/api/login/state').catch(() => null);
+    const state = res?.ok ? await res.json() : null;
+    if (res?.status === 404 || state?.signedIn) home(); // not a hosted MuktoOS, or this browser is signed in already
+    else if (!state) $('sub').textContent = 'Cannot reach MuktoOS. Reload the page to try again.';
+    else {
+      const setup = state.setup;
+      $('title').textContent = setup ? 'Make your login' : 'Sign in';
+      $('sub').textContent = setup ? 'First visit: choose the username and password for this MuktoOS.' : 'MuktoOS';
+      $('fields').innerHTML = setup
+        ? `${field('code', 'Setup code (from the server, so only its owner can do this)', 'text', 'off')}${field('username', 'Username', 'text', 'username')}
+           ${field('password', 'Password (at least 10 characters)', 'password', 'new-password')}${field('password2', 'Password again', 'password', 'new-password')}`
+        : `${field('username', 'Username', 'text', 'username')}${field('password', 'Password', 'password', 'current-password')}`;
+      $('go').textContent = setup ? 'Create login' : 'Sign in';
+      $('form').hidden = false;
+      $(setup ? 'code' : 'username').focus();
+      $('form').addEventListener('submit', async (e) => {
+        e.preventDefault();
+        $('err').textContent = '';
+        const v = (id) => $(id).value;
+        if (setup && v('password') !== v('password2')) { $('err').textContent = 'The two passwords are not the same.'; return; }
+        $('go').disabled = true;
+        try {
+          if (setup) await post('/api/login/setup', { code: v('code'), username: v('username'), password: v('password') });
+          else await post('/api/login', { username: v('username'), password: v('password') });
+          home();
+        } catch (err) { $('err').textContent = err.message; $('go').disabled = false; }
+      });
+    }
+  </script>
+</body>
+</html>

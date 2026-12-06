@@ -25,8 +25,14 @@ const DEFAULTS = {
   aiEngine: 'claude',               // default engine for new sessions: claude | agy
   psiKey: '',
   localZipDir: '', // empty = ~/MuktoOS Premium
+  webZips: { url: '', user: '', password: '' }, // a web address of your own that lists premium zips (see webzips.js)
   projectsDir: '', // empty = ~/MuktoOS Projects (a context folder per server project)
+  agentSync: '',   // user@host of another MuktoOS whose agent folders are kept the same as these (see agentsync.js)
   remote: { enabled: false, port: 8443, devices: [] },
+  // MCP server for the user's own AI agent (mcp.js): off until switched on in Settings. tokenHash: SHA-256 of the
+  // bearer token, never the token. access: what the AI may do when the agent approves a task (ask | full).
+  mcp: { enabled: false, port: 8787, tokenHash: '', access: 'ask' },
+  login: { username: '', hash: '', sessions: [] }, // hosted MuktoOS only: the owner's sign-in (see login.js)
   push: { publicKey: '', privateKey: '', subject: 'mailto:admin@localhost' },
 };
 
@@ -84,7 +90,9 @@ export function publicConfig(cfg = loadConfig()) {
     backupKeepDays: cfg.backupKeepDays,
     psiKey: maskToken(cfg.psiKey),
     localZipDir: cfg.localZipDir,
+    webZips: { url: cfg.webZips.url, user: cfg.webZips.user, hasPassword: !!cfg.webZips.password },
     projectsDir: cfg.projectsDir,
+    agentSync: cfg.agentSync,
     hasPsiKey: !!cfg.psiKey,
     remote: { enabled: cfg.remote.enabled, port: cfg.remote.port },
     configDir: CONFIG_DIR,

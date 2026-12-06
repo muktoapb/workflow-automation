@@ -17,6 +17,9 @@ import { notify, refreshSession } from './events.js';
 import { cleanBackups } from './tools.js';
 import { saveClaudeLimits } from '../usage.js';
 import { siteOf, computerPrompt, computerAccessRules, canAct } from './computer.js';
+import { hostPrompt, hostAccessRules } from './host.js';
+import { knownServers } from '../servers.js';
+import { HOSTED } from '../login.js';
 
 export const APP_TOKEN = crypto.randomBytes(32).toString('hex');
 const BRIDGE = path.join(path.dirname(fileURLToPath(import.meta.url)), 'mcp-bridge.js');
@@ -58,7 +61,8 @@ Rules (enforced; violations are rejected):
    with the exact command (it runs in ${site.local_path}); the user clicks Run if they agree. Then STOP; when they come back,
    read the result with command_output. The user reviews your changes, commits and deploys.
 5. Keep explanations short. When done, call final_report in Markdown: what changed (files, per phase), how to test it,
-   and that the user should review the diff, commit, push and deploy.`;
+   and that the user should review the diff, commit, push and deploy. If a dev server is running on this Mac and the
+   work changed how a page looks, call screenshot (with local_port) so the user sees it.`;
 }
 
 // The user switched on Full access: shell commands and edits in the folder without approval.
@@ -81,6 +85,7 @@ A git snapshot was taken when full access was switched on, so the user can undo 
 // What the chat's Access setting allows, in the AI's words. Also sent as a notice when the user switches it.
 function accessRules(session) {
   if (session.workspace === 'computer') return computerAccessRules(session);
+  if (session.workspace === 'host') return hostAccessRules(session);
   const mac = session.workspace === 'mac';
   if (session.access === 'read') {
     return `ACCESS: READ ONLY (set by the user). Investigate and answer, but change nothing: no edits, no write tools${mac ? (session.engine === 'codex' ? ', no shell commands that change anything (looking with cat, ls, rg, git diff is fine: your sandbox is read-only)' : ', no shell commands') : ''}.
@@ -105,6 +110,7 @@ function systemPrompt(session, site) {
 
 function baseSystemPrompt(session, site) {
   if (session.workspace === 'mac') return macPrompt(session, site);
+  if (session.workspace === 'host') return hostPrompt(session, site);
   if (site.type !== 'wordpress') {
     return `You are maintaining the ${TYPES[site.type]?.label || site.type} project ${site.domain} on its server (project folder: ${site.wp_path || 'unknown'}).
 ${KIND_BRIEF[session.kind] || KIND_BRIEF.chat}
@@ -129,7 +135,9 @@ Rules (enforced by the tools; violations are rejected):
 4. Anything touching existing SEO data (Yoast, Rank Math, AIOSEO, SEOPress, titles, descriptions, redirects) needs request_confirmation first.
 5. If an update run holds the site, stop and tell the user.
 6. Keep explanations short and concrete. When all approved work is done, call final_report with a Markdown report:
-   what was found, what changed (per phase), before/after measurements, backups taken, and recommended next steps.`;
+   what was found, what changed (per phase), before/after measurements, backups taken, and recommended next steps.
+7. When work changes how a page looks, call screenshot for that page before the change and again after it (after clearing
+   caches), so the user sees the result. Also when the user asks for a screenshot.`;
 }
 
 async function insertMessage(sessionId, role, content, data = null) {
@@ -142,13 +150,30 @@ async function insertMessage(sessionId, role, content, data = null) {
 
 export const isWorking = (sessionId) => procs.has(sessionId);
 
-export async function createSession({ siteId, kind, startedBy, workspace = 'server', engine = 'claude' }) {
+// A model name as the AI programs take it, or null for the AI's default model.
+function cleanModel(model) {
+  const name = String(model || '').trim() || null;
+  if (name && !/^[\w.:\[\]-]{1,80}$/.test(name)) throw Object.assign(new Error('Invalid model name'), { status: 400 });
+  return name;
+}
+
+export async function createSession({ siteId, kind, startedBy, workspace = 'server', engine = 'claude', model, server = null }) {
   if (!ENGINES[engine]) throw Object.assign(new Error('engine must be claude, agy or codex'), { status: 400 });
+  model = cleanModel(model);
   if (!KIND_BRIEF[kind]) throw Object.assign(new Error('kind must be speed, seo, task or chat'), { status: 400 });
-  if (!['server', 'mac', 'computer'].includes(workspace)) throw Object.assign(new Error('workspace must be server, mac or computer'), { status: 400 });
+  if (!['server', 'mac', 'computer', 'host'].includes(workspace)) throw Object.assign(new Error('workspace must be server, mac, computer or host'), { status: 400 });
+  if (HOSTED && (workspace === 'mac' || workspace === 'computer')) throw Object.assign(new Error('Chats about the Mac are only in MuktoOS on the Mac'), { status: 400 });
+  if (workspace === 'host') { // a whole server, no project behind it; only a server MuktoOS already knows; starts in Ask first
+    const known = (await knownServers()).find((k) => k.hostname === server?.hostname && k.username === server?.username && k.port === Number(server?.port || 22));
+    if (!known) throw Object.assign(new Error('Server not found'), { status: 404 });
+    const { rows: [c] } = await q(
+      `INSERT INTO ai_sessions (site_id, kind, started_by, workspace, engine, host, model) VALUES (NULL,'chat',$1,'host',$2,$3,$4) RETURNING *`,
+      [startedBy, engine, { hostname: known.hostname, username: known.username, port: known.port, name: known.name || null }, model]);
+    return c;
+  }
   if (workspace === 'computer') { // the whole Mac, no project behind it; starts in Ask first
     const { rows: [c] } = await q(
-      `INSERT INTO ai_sessions (site_id, kind, started_by, workspace, engine) VALUES (NULL,'chat',$1,'computer',$2) RETURNING *`, [startedBy, engine]);
+      `INSERT INTO ai_sessions (site_id, kind, started_by, workspace, engine, model) VALUES (NULL,'chat',$1,'computer',$2,$3) RETURNING *`, [startedBy, engine, model]);
     return c;
   }
   const { rows: [site] } = await q('SELECT * FROM sites WHERE id=$1', [siteId]);
@@ -160,7 +185,7 @@ export async function createSession({ siteId, kind, startedBy, workspace = 'serv
     if (!info.git) throw Object.assign(new Error('The Mac folder must be a git repository so Claude\'s changes can be undone.'), { status: 409 });
   }
   const { rows: [s] } = await q(
-    'INSERT INTO ai_sessions (site_id, kind, started_by, workspace, engine) VALUES ($1,$2,$3,$4,$5) RETURNING *', [siteId, kind, startedBy, workspace, engine]);
+    'INSERT INTO ai_sessions (site_id, kind, started_by, workspace, engine, model) VALUES ($1,$2,$3,$4,$5,$6) RETURNING *', [siteId, kind, startedBy, workspace, engine, model]);
   return s;
 }
 
@@ -227,6 +252,7 @@ export async function send(sessionId, text, { startedBy = 'user', silent = false
 
   const dir = path.join(CONFIG_DIR, 'sessions', String(sessionId));
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  fs.mkdirSync(uploadsDir(sessionId), { recursive: true, mode: 0o700 }); // attachments and screenshots; made up front so the AI may open a screenshot it just took
   const mcpServer = { command: process.execPath, args: [BRIDGE], env: { APP_API: appApi, APP_TOKEN, SESSION_ID: String(sessionId) } };
   const run = eng.command({
     session, site, cfg: loadConfig(), dir, mcpServer, images: imagePaths, uploads: fs.existsSync(uploadsDir(sessionId)) ? fs.realpathSync(uploadsDir(sessionId)) : null, prompt: fullPrompt, system: systemPrompt(session, site) + agentContext(site),
@@ -256,9 +282,9 @@ export async function send(sessionId, text, { startedBy = 'user', silent = false
   child.on('close', async (code) => {
     procs.delete(sessionId);
     await chain;
-    const hint = eng.failureHint(stderr);
+    const hint = eng.failureHint(stderr), byUser = stopped.delete(sessionId);
     if ((code !== 0 && !gotResult) || (hint && /stopped/.test(hint))) {
-      await insertMessage(sessionId, 'error', hint || `${eng.label} exited with code ${code}`, { stderr });
+      await insertMessage(sessionId, 'error', byUser ? 'Stopped before it finished.' : (hint || `${eng.label} exited with code ${code}`), { stderr });
     }
     // "This Mac" chats: an approval covers the one run that used it. More work needs a new plan.
     if (session.workspace === 'computer' && session.access !== 'full' && session.approved_phases.length && gotResult) {
@@ -289,9 +315,11 @@ async function handleEvents(sessionId, events) {
   return done;
 }
 
+const stopped = new Set(); // chats the user stopped: their end is said as that, not as an error code
 export function stop(sessionId) {
   const child = procs.get(sessionId);
   if (!child) return false;
+  stopped.add(sessionId);
   child.kill('SIGTERM');
   setTimeout(() => { if (procs.get(sessionId) === child) child.kill('SIGKILL'); }, 5000).unref();
   return true;
@@ -327,10 +355,9 @@ export async function setChatOptions(sessionId, { engine, model, access }, by) {
   if (procs.has(sessionId)) throw Object.assign(new Error('Wait until the AI finishes this turn (or Stop it), then switch.'), { status: 409 });
   const { rows: [s] } = await q('SELECT * FROM ai_sessions WHERE id=$1', [sessionId]);
   if (!s) throw Object.assign(new Error('Not found'), { status: 404 });
-  const next = { engine: engine ?? s.engine, model: model === undefined ? s.model : (String(model || '').trim() || null), access: access ?? s.access };
+  const next = { engine: engine ?? s.engine, model: model === undefined ? s.model : cleanModel(model), access: access ?? s.access };
   if (!ENGINES[next.engine]) throw Object.assign(new Error('Unknown AI'), { status: 400 });
   if (!ACCESS_LABEL[next.access]) throw Object.assign(new Error('access must be read, ask or full'), { status: 400 });
-  if (next.model && !/^[\w.:\[\]-]{1,80}$/.test(next.model)) throw Object.assign(new Error('Invalid model name'), { status: 400 });
   if (next.engine !== s.engine && engine && model === undefined) next.model = null; // other AI: its own default model
   const notes = [], events = [];
   if (next.access !== s.access) {
@@ -339,6 +366,7 @@ export async function setChatOptions(sessionId, { engine, model, access }, by) {
     events.push(`Access: ${ACCESS_LABEL[next.access]} (by ${by})${next.access === 'full' ? (s.workspace === 'computer'
       ? ' · the AI may run commands, open apps and change files on this Mac without a plan. There is no undo.' : s.workspace === 'mac'
       ? ' · the AI may run commands and edit the folder without approval; a snapshot was taken, Undo restores the files.'
+      : s.workspace === 'host' ? ' · the AI may run any command on this server without a plan. A server has no automatic undo.'
       : ' · the AI may change the live site without a plan; it still backs up before every change.') : next.access === 'read' ? ' · the AI can only look, not change anything.' : ' · plan first, changes only after you approve.'}`);
     notes.push(accessRules({ ...s, access: next.access }));
   }

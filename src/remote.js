@@ -42,6 +42,7 @@ export async function tailscaleStatus() {
     const dns = (s.Self?.DNSName || '').replace(/\.$/, '');
     return {
       installed: true, running: s.BackendState === 'Running', dnsName: dns,
+      ip: (s.BackendState === 'Running' && (s.Self?.TailscaleIPs || []).find((a) => /^\d+(\.\d+){3}$/.test(a))) || '', // this machine's Tailscale IPv4
       user: s.User?.[s.Self?.UserID]?.LoginName || '',
       url: dns ? `https://${dns}:${loadConfig().remote.port}` : '',
     };
@@ -94,7 +95,7 @@ export function createPairRequest({ name, userAgent, tsUser }) {
 export const publicRequest = (r) => ({ id: r.id, code: r.code, name: r.name, userAgent: r.userAgent, tsUser: r.tsUser, created: r.created });
 export const pendingRequests = () => { prune(); return [...requests.values()].filter((r) => r.status === 'pending').map(publicRequest); };
 
-function describeUA(ua = '') {
+export function describeUA(ua = '') {
   const device = /iPhone/.test(ua) ? 'iPhone' : /iPad/.test(ua) ? 'iPad' : /Android/.test(ua) ? 'Android' : /Mac OS X/.test(ua) ? 'Mac' : /Windows/.test(ua) ? 'Windows' : 'Device';
   const browser = /CriOS|Chrome/.test(ua) ? 'Chrome' : /FxiOS|Firefox/.test(ua) ? 'Firefox' : /Safari/.test(ua) ? 'Safari' : 'Browser';
   return `${device} · ${browser}`;

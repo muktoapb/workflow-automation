@@ -10,9 +10,9 @@ import { loadConfig } from './config.js';
 import { q } from './db.js';
 import { TYPES } from './projects.js';
 
-const AUTO_START = '<!-- MuktoOS:auto:start · rewritten by MuktoOS, put your own notes under "Notes" -->';
-const AUTO_END = '<!-- MuktoOS:auto:end -->';
-const YOURS = '# --- Yours: fill these in. MuktoOS never changes anything below this line. ---';
+export const AUTO_START = '<!-- MuktoOS:auto:start · rewritten by MuktoOS, put your own notes under "Notes" -->';
+export const AUTO_END = '<!-- MuktoOS:auto:end -->';
+export const YOURS = '# --- Yours: fill these in. MuktoOS never changes anything below this line. ---';
 
 export const projectsDir = (cfg = loadConfig()) =>
   (cfg.projectsDir || path.join(os.homedir(), 'MuktoOS Projects')).replace(/^~(?=\/|$)/, os.homedir());
@@ -104,7 +104,7 @@ function autoBlock(site, recent) {
   return lines.join('\n');
 }
 
-const NOTES_TEMPLATE = '\n\n## Notes\nAnything an agent should know about this project: quirks, decisions, who the client is, what not to touch.\n';
+export const NOTES_TEMPLATE = '\n\n## Notes\nAnything an agent should know about this project: quirks, decisions, who the client is, what not to touch.\n';
 
 async function recentActivity(siteId) {
   const { rows } = await q(
@@ -127,7 +127,11 @@ export async function syncAgentDir(site) {
   const auto = autoBlock(site, await recentActivity(site.id));
   const a = agents?.indexOf(AUTO_START) ?? -1, b = agents?.indexOf(AUTO_END) ?? -1;
   if (agents === null) agents = `# ${site.domain}\n\n${auto}${NOTES_TEMPLATE}`;
-  else if (a >= 0 && b > a) agents = agents.slice(0, a) + auto + agents.slice(b + AUTO_END.length);
+  else if (a >= 0 && b > a) {
+    // Keep the old block, time and all, when nothing else in it changed: the file then stays byte for byte the same.
+    const old = agents.slice(a, b + AUTO_END.length), noTime = (t) => t.replace(/^_Refreshed [^\n]*_$/m, '');
+    agents = agents.slice(0, a) + (noTime(old) === noTime(auto) ? old : auto) + agents.slice(b + AUTO_END.length);
+  }
   else agents = `${auto}\n\n${agents}`; // the user removed the markers: keep everything they wrote
   writeIfChanged(file('AGENTS.md'), agents);
 

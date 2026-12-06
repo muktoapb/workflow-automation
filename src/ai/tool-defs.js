@@ -61,7 +61,7 @@ export const TOOL_DEFS = {
   },
   ssh_write: {
     description: 'Run a command that changes the site (e.g. wp option update, wp plugin install). Requires an approved phase and a backup_id taken this session.',
-    input: { command: z.string().min(1).max(4000), phase, backup_id: z.number().int().positive() },
+    input: { command: z.string().min(1).max(4000), phase, backup_id: z.number().int().positive().optional().describe('Required, except in a chat about a whole server') },
   },
   clear_caches: {
     description: 'Clear all known caches (page cache plugins, Elementor CSS, object cache).',
@@ -82,6 +82,18 @@ export const TOOL_DEFS = {
   report_phase: {
     description: 'Report the outcome of a finished phase (what changed, before/after measurements).',
     input: { phase, summary: z.string(), before: z.string().default(''), after: z.string().default('') },
+  },
+  screenshot: {
+    description: 'Take a picture of a web page as a logged-out visitor sees it right now, show it in the chat and keep a copy in the user\'s Pictures folder. Use it when work that changes how a page looks is done, so the user sees the result; take one before the change too when you can. It changes nothing. Pages behind a login (wp-admin) cannot be photographed.',
+    input: {
+      path: z.string().max(1000).default('/').describe('Page on this project\'s live site, e.g. "/" or "/shop/"'),
+      local_port: z.number().int().min(1).max(65535).optional().describe('Chats on the Mac copy: photograph the dev server on this Mac instead (http://localhost:PORT + path)'),
+      url: z.string().max(2000).optional().describe('"This Mac" chats only: the full web address (https://…)'),
+      phone: z.boolean().default(false).describe('Narrow phone-size view instead of desktop'),
+      tall: z.boolean().default(false).describe('A tall picture that shows more of the page than the first screen'),
+      screen: z.boolean().default(false).describe('"This Mac" chats only, once you may act: a picture of the Mac\'s screen as it is right now (every display, one picture each), instead of a web page'),
+      note: z.string().max(140).default('').describe('Caption shown to the user, e.g. "Home page after the logo change"'),
+    },
   },
   final_report: {
     description: 'Submit the final report for this session in Markdown.',

@@ -5,6 +5,7 @@ import path from 'node:path';
 import { TOOL_NAMES, MCP_SERVER_NAME, mcpToolName } from '../tool-defs.js';
 import { SERVER_WRITE } from '../tools.js';
 import { COMPUTER_TOOLS, canAct, privatePaths } from '../computer.js';
+import { chatTools } from '../host.js';
 import { CONFIG_FILE } from '../../config.js';
 
 export const label = 'Claude';
@@ -26,9 +27,10 @@ export function toolArgs(session, site, uploads = null) {
     return ['--add-dir', home, '--allowedTools', ...allow, '--disallowedTools', ...deny];
   }
   if (session.workspace !== 'mac') {
-    return ['--allowedTools', ...TOOL_NAMES.filter((n) => !(read && SERVER_WRITE.has(n))).map(mcpToolName), 'WebSearch', 'WebFetch', ...seeImages,
+    const ours = chatTools(session).filter((n) => !(read && SERVER_WRITE.has(n)));
+    return ['--allowedTools', ...ours.map(mcpToolName), 'WebSearch', 'WebFetch', ...seeImages,
       '--disallowedTools', 'Bash', 'Edit', 'Write', ...(uploads ? [] : ['Read']), 'Glob', 'Grep', 'Task', 'NotebookEdit',
-      ...(read ? TOOL_NAMES.filter((n) => SERVER_WRITE.has(n)).map(mcpToolName) : [])];
+      ...TOOL_NAMES.filter((n) => !ours.includes(n)).map(mcpToolName)];
   }
   const dir = site.local_path.replace(/\/+$/, '');
   const abs = `/${dir}`; // Claude Code permission rules: //absolute/path

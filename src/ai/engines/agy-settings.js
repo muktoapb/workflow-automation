@@ -8,6 +8,7 @@ import path from 'node:path';
 import { TOOL_NAMES, MCP_SERVER_NAME } from '../tool-defs.js';
 import { SERVER_WRITE } from '../tools.js';
 import { COMPUTER_TOOLS, canAct, privatePaths } from '../computer.js';
+import { chatTools } from '../host.js';
 import { CONFIG_FILE } from '../../config.js';
 
 const SKIP = new Set(['node_modules', '.git', 'vendor', '.next', 'dist', 'build', '.venv', '.pnpm-store']);
@@ -63,12 +64,12 @@ export function agySettings(session, site) {
   }
   const mac = session.workspace === 'mac';
   const read = session.access === 'read', full = session.access === 'full';
-  const ours = TOOL_NAMES.filter((n) => !((mac || read) && SERVER_WRITE.has(n)));
+  const ours = chatTools(session).filter((n) => !((mac || read) && SERVER_WRITE.has(n)));
   const allow = ['read_url(*)', ...ours.map((n) => `mcp(${MCP_SERVER_NAME}/${n})`)];
   const deny = [
     ...(mac && full ? [] : ['command(*)']), 'execute_url(*)', 'download_url(*)', 'unsandboxed(*)',
     ...userMcpServers().map((n) => `mcp(${n}/*)`),
-    ...(mac || read ? [...SERVER_WRITE].map((n) => `mcp(${MCP_SERVER_NAME}/${n})`) : []),
+    ...TOOL_NAMES.filter((n) => !ours.includes(n)).map((n) => `mcp(${MCP_SERVER_NAME}/${n})`),
   ];
   if (!mac) {
     deny.push('write_file(*)');

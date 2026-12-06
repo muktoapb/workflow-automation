@@ -22,6 +22,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     buildMenu()
     buildWindow()
     UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
+    requestFolderAccess()
     DispatchQueue.global().async {
       if !self.serverUp() { self.startServer() }
       for _ in 0..<120 { // wait up to 60 s
@@ -29,6 +30,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         Thread.sleep(forTimeInterval: 0.5)
       }
       DispatchQueue.main.async { self.showError("The server did not start. See ~/Library/Logs/MuktoOS.log") }
+    }
+  }
+
+  // macOS asks once per folder before an app, and everything it starts (the server, the AI tools), may read
+  // Documents, Desktop or Downloads. Ask for all three now, when the app opens, rather than in the middle of a chat.
+  // No app can skip the question; once allowed, macOS remembers it until the app itself changes.
+  func requestFolderAccess() {
+    DispatchQueue.global(qos: .utility).async {
+      for dir in [FileManager.SearchPathDirectory.documentDirectory, .desktopDirectory, .downloadsDirectory] {
+        if let url = FileManager.default.urls(for: dir, in: .userDomainMask).first {
+          _ = try? FileManager.default.contentsOfDirectory(atPath: url.path)
+        }
+      }
     }
   }
 
